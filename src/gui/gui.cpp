@@ -1,4 +1,5 @@
 #include "gui/gui.hpp"
+#include "gui/cocos/frontend.hpp"
 #include "gui/pride_mode.hpp"
 #include "lang/localization.hpp"
 #include "ToastyReplay.hpp"
@@ -10,6 +11,9 @@
 #include <Geode/Bindings.hpp>
 #include <Geode/modify/LoadingLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/CCMouseDispatcher.hpp>
+#include <Geode/utils/file.hpp>
+#include <Geode/utils/async.hpp>
 #include <filesystem>
 #include <array>
 #include <charconv>
@@ -60,6 +64,40 @@ static ImU32 toU32(const ImVec4& c) {
 static ImVec2 snapPos(ImVec2 p) {
     return ImVec2(std::round(p.x), std::round(p.y));
 }
+
+#ifndef GEODE_IS_IOS
+class $modify(ToastyReplayMouseDispatcher, CCMouseDispatcher) {
+    static void onModify(auto& self) {
+        (void)self.setHookPriorityPre("CCMouseDispatcher::dispatchScrollMSG", Priority::FirstPre);
+    }
+
+    bool dispatchScrollMSG(float y, float x) {
+        if (!ImGui::GetCurrentContext()) {
+            return CCMouseDispatcher::dispatchScrollMSG(y, x);
+        }
+        auto* ui = MenuInterface::get();
+        bool const menuOverlayActive = ui
+            && (ui->shown || ui->anim.openProgress > 0.0f || ui->anim.opening || ui->anim.closing);
+        auto& io = ImGui::GetIO();
+        bool cursorOverMenu = false;
+        if (menuOverlayActive) {
+            ImVec2 const mp = io.MousePos;
+            ImVec2 const wp = ui->windowPos;
+            ImVec2 const ws = ui->windowSize;
+            cursorOverMenu = mp.x >= wp.x && mp.x <= wp.x + ws.x
+                && mp.y >= wp.y && mp.y <= wp.y + ws.y;
+        }
+        bool const imguiWantsMouse = io.WantCaptureMouse;
+        if (cursorOverMenu || imguiWantsMouse) {
+            io.AddMouseWheelEvent(x * (1.f / 10.f), -y * (1.f / 10.f));
+            io.WantCaptureMouse = true;
+            ImGui::SetNextFrameWantCaptureMouse(true);
+            return true;
+        }
+        return CCMouseDispatcher::dispatchScrollMSG(y, x);
+    }
+};
+#endif
 
 static size_t countMacroClicks(const MacroSequence* macro) {
     if (!macro) return 0;
@@ -229,6 +267,13 @@ static void imguiTextTr(std::string_view key) {
     ImGui::TextUnformatted(text.c_str());
 }
 
+static void imguiTextTrTip(std::string_view key, std::string_view tip) {
+    auto text = trString(key);
+    ImGui::TextUnformatted(text.c_str());
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", trString(tip).c_str());
+}
+
 static void imguiTextWrappedTr(std::string_view key) {
     auto text = trString(key);
     ImGui::TextWrapped("%s", text.c_str());
@@ -374,7 +419,6 @@ namespace {
     }
 
 }
-
 
 ImVec4 ThemeEngine::computeCycleColor(float rate) const {
     static float hueVal = 0.0f;
@@ -813,7 +857,7 @@ bool StyledSliderFloat(const char* label, float* value, float vmin, float vmax, 
     ImGui::PushID(label);
     ImVec2 pos = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    float availWidth = ImGui::GetContentRegionAvail().x - 10.0f;
+    float availWidth = ImGui::GetContentRegionAvail().x - 18.0f;
     float dt = ImGui::GetIO().DeltaTime;
     ImVec4 accent = theme.getAccent();
     std::string displayLabel = getLocalizedDisplayLabel(label);
@@ -1019,7 +1063,18 @@ bool ModuleCard(const char* name, const char* description, bool* enabled,
     dl->AddText(ImVec2(pos.x + 14.0f, pos.y + (description ? 9.0f : 12.0f)), nameCol, displayName.c_str());
 
     if (description) {
-        dl->AddText(ImVec2(pos.x + 14.0f, pos.y + 31.0f), theme.getTextSecondaryU32(), displayDescription.c_str());
+        float const maxDescWidth = width - 14.0f - 40.0f - 12.0f - 8.0f;
+        std::string truncated = displayDescription;
+        if (ImGui::CalcTextSize(truncated.c_str()).x > maxDescWidth) {
+            std::string const ellipsis = "...";
+            float const ellipsisWidth = ImGui::CalcTextSize(ellipsis.c_str()).x;
+            while (truncated.size() > 1
+                && ImGui::CalcTextSize(truncated.c_str()).x + ellipsisWidth > maxDescWidth) {
+                truncated.pop_back();
+            }
+            truncated += ellipsis;
+        }
+        dl->AddText(ImVec2(pos.x + 14.0f, pos.y + 31.0f), theme.getTextSecondaryU32(), truncated.c_str());
     }
 
     float toggleW = 40.0f, toggleH = 20.0f;
@@ -1063,6 +1118,13 @@ bool ModuleCardBegin(const char* name, const char* description, bool* enabled,
     float t = anim.easeOutCubic(data.progress);
 
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, t);
+
+    if (keybind) {
+        ImGui::Dummy(ImVec2(0, 4));
+        Widgets::KeybindButton("Keybind", keybind, theme, anim);
+        ImGui::Dummy(ImVec2(0, 6));
+    }
+
     ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(0, 0, 0, 0));
     char childId[128];
     snprintf(childId, sizeof(childId), "##mod_%s", name);
@@ -1070,11 +1132,6 @@ bool ModuleCardBegin(const char* name, const char* description, bool* enabled,
     ImGui::BeginChild(childId, ImVec2(-1, childH), ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::Indent(14);
     ImGui::Dummy(ImVec2(0, 4));
-
-    if (keybind) {
-        Widgets::KeybindButton("Keybind", keybind, theme, anim);
-        ImGui::Dummy(ImVec2(0, 6));
-    }
 
     return true;
 }
@@ -1156,13 +1213,11 @@ void KeybindButton(const char* label, int* keyCode, ThemeEngine& theme, Animatio
     ImGui::PushID(keyCode);
     std::string displayLabel = getLocalizedDisplayLabel(label);
 
-    
     static int* settingsRebindActive = nullptr;
     static int settingsRebindBackup = 0;
 
     bool isRebinding = (ui->rebindTarget == keyCode);
 
-    
     if (settingsRebindActive == keyCode && !isRebinding) {
         int newKey = *keyCode;
         bool changed = newKey != settingsRebindBackup;
@@ -1716,7 +1771,7 @@ void MenuInterface::drawReplayTab() {
         if (engine->engineMode != MODE_CAPTURE) {
             auto startCapture = [engine]() {
                 bool previousTTRMode = engine->ttrMode;
-                engine->ttrMode = true;
+                engine->applyRecordingFormatSelection();
                 if (PlayLayer::get()) {
                     if (!engine->beginCapture(PlayLayer::get()->m_level)) {
                         engine->ttrMode = previousTTRMode;
@@ -1759,7 +1814,8 @@ void MenuInterface::drawReplayTab() {
         Widgets::StatusBadge("RECORDING", ImVec4(1.0f, 0.3f, 0.3f, 1.0f));
         ImGui::SameLine();
         const char* recordingFormatLabel = engine->ttrMode
-            ? (engine->activeTTR && engine->activeTTR->loadedFromLegacyFormat() ? "TTR" : "TTR2")
+            ? (engine->activeTTR && engine->activeTTR->loadedFromTTR3() ? "TTR3"
+                : (engine->activeTTR && engine->activeTTR->loadedFromLegacyFormat() ? "TTR" : "TTR2"))
             : "GDR";
         Widgets::StatusBadge(recordingFormatLabel,
             engine->ttrMode ? getTTRTagColor() : ImVec4(1.0f, 0.9f, 0.2f, 1.0f));
@@ -1847,7 +1903,8 @@ void MenuInterface::drawReplayTab() {
         Widgets::StatusBadge("PLAYING", ImVec4(0.3f, 1.0f, 0.3f, 1.0f));
         ImGui::SameLine();
         const char* activeFormatLabel = engine->ttrMode
-            ? (engine->activeTTR && engine->activeTTR->loadedFromLegacyFormat() ? "TTR" : "TTR2")
+            ? (engine->activeTTR && engine->activeTTR->loadedFromTTR3() ? "TTR3"
+                : (engine->activeTTR && engine->activeTTR->loadedFromLegacyFormat() ? "TTR" : "TTR2"))
             : "GDR";
         Widgets::StatusBadge(activeFormatLabel,
             engine->ttrMode ? getTTRTagColor() : ImVec4(1.0f, 0.9f, 0.2f, 1.0f));
@@ -1895,9 +1952,44 @@ void MenuInterface::drawReplayTab() {
 
     Widgets::SectionHeader("Usable Replays", theme);
 
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputTextWithHint("##replaySearch", trString("Search...").c_str(), replaySearchBuffer, sizeof(replaySearchBuffer))) {
+        replayCurrentPage = 0;
+    }
+    ImGui::Dummy(ImVec2(0, 4));
+
+    std::vector<std::string> filteredMacros;
+    std::string replaySearchLower = replaySearchBuffer;
+    std::transform(replaySearchLower.begin(), replaySearchLower.end(), replaySearchLower.begin(), ::tolower);
+    for (auto const& macro : engine->storedMacros) {
+        std::string macroLower = macro;
+        std::transform(macroLower.begin(), macroLower.end(), macroLower.begin(), ::tolower);
+        if (replaySearchLower.empty() || macroLower.find(replaySearchLower) != std::string::npos) {
+            filteredMacros.push_back(macro);
+        }
+    }
+
+    int totalMacros = (int)filteredMacros.size();
+    int totalPages = (totalMacros + replayPageSize - 1) / replayPageSize;
+    if (totalPages == 0) totalPages = 1;
+    if (replayCurrentPage >= totalPages) replayCurrentPage = totalPages - 1;
+    if (replayCurrentPage < 0) replayCurrentPage = 0;
+
+    ImGui::BeginGroup();
+    if (ImGui::ArrowButton("##prevPageReplay", ImGuiDir_Up) && replayCurrentPage > 0) replayCurrentPage--;
+    ImGui::SameLine();
+    auto replayPageText = trFormat("Page {current} / {total}",
+        fmt::arg("current", replayCurrentPage + 1),
+        fmt::arg("total", totalPages));
+    ImGui::TextUnformatted(replayPageText.c_str());
+    ImGui::SameLine();
+    if (ImGui::ArrowButton("##nextPageReplay", ImGuiDir_Down) && replayCurrentPage < totalPages - 1) replayCurrentPage++;
+    ImGui::EndGroup();
+    ImGui::Dummy(ImVec2(0, 8));
+
     float listPadY = 8.0f;
     float listPadX = 10.0f;
-    float listH = std::max(80.0f, std::min(200.0f, (float)engine->storedMacros.size() * 28.0f + listPadY * 2.0f));
+    float listH = std::max(80.0f, std::min(200.0f, (float)filteredMacros.size() * 28.0f + listPadY * 2.0f));
     ImVec2 listPos = ImGui::GetCursorScreenPos();
     float listW = ImGui::GetContentRegionAvail().x;
     drawSolidRect(ImGui::GetWindowDrawList(), listPos, ImVec2(listPos.x + listW, listPos.y + listH), theme.cornerRadius, theme, 0.55f);
@@ -1909,7 +2001,7 @@ void MenuInterface::drawReplayTab() {
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + listPadX);
     ImGui::Dummy(ImVec2(0, listPadY));
 
-    if (engine->storedMacros.empty()) {
+    if (filteredMacros.empty()) {
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + listPadX);
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 0.4f));
         imguiTextTr("No usable replays");
@@ -1923,8 +2015,10 @@ void MenuInterface::drawReplayTab() {
         replayLoadReadyTime = ImGui::GetTime() + static_cast<double>(ImGui::GetIO().MouseDoubleClickTime) + 0.02;
     };
 
-    auto macroListCopy = engine->storedMacros;
-    for (const auto& macroName : macroListCopy) {
+    int macroStartIdx = replayCurrentPage * replayPageSize;
+    int macroEndIdx = std::min(macroStartIdx + replayPageSize, totalMacros);
+    for (int macroIdx = macroStartIdx; macroIdx < macroEndIdx; ++macroIdx) {
+        const std::string& macroName = filteredMacros[macroIdx];
         bool isSelected = (engine->hasMacro() && engine->engineMode != MODE_CAPTURE && engine->getMacroName() == macroName);
         bool isIncompatible = engine->incompatibleMacros.count(macroName) > 0;
         bool isCBS = engine->cbsMacros.count(macroName) > 0;
@@ -2353,10 +2447,80 @@ void MenuInterface::drawReplayTab() {
     }
 
     ImGui::SameLine(0, 10);
-    if (Widgets::StyledButton("Open Folder", ImVec2(btnW, 28), theme, anim)) {
-        auto dir = getReplayDirectoryPath();
-        if (std::filesystem::exists(dir) || std::filesystem::create_directory(dir))
-            utils::file::openFolder(dir);
+    {
+        auto replayDir = getReplayDirectoryPath();
+        if (Widgets::StyledButton("Import", ImVec2(btnW, 28), theme, anim)) {
+            geode::utils::file::FilePickOptions options;
+            options.filters = {
+                geode::utils::file::FilePickOptions::Filter {
+                    "All ToastyReplay-compatible macros",
+                    {
+                        "*.ttr3", "*.ttr2", "*.ttr",
+                        "*.gdr", "*.gdr.json", "*.gdr2",
+                        "*.mhr", "*.mhr.json", "*.echo", "*.echo.json",
+                        "*.zbf", "*.ybf", "*.ybot", "*.thyst", "*.osr",
+                        "*.macro", "*.replaybot", "*.rsh", "*.kd", "*.txt",
+                        "*.re", "*.re2", "*.re3", "*.ddhor",
+                        "*.xbot", "*.xd", "*.qb", "*.rbot",
+                        "*.zr", "*.slc", "*.slc2", "*.slc3",
+                        "*.uv", "*.tcm", "*.json", "*.replay"
+                    }
+                },
+                geode::utils::file::FilePickOptions::Filter { "All files", { "*" } }
+            };
+            auto destDir = replayDir;
+            geode::async::spawn(
+                geode::utils::file::pick(geode::utils::file::PickMode::OpenFile, std::move(options)),
+                [destDir](geode::Result<std::optional<std::filesystem::path>> result) {
+                    if (!result.isOk()) {
+                        Notification::create(
+                            fmt::format("Import failed: {}", result.unwrapErr()),
+                            NotificationIcon::Error
+                        )->show();
+                        return;
+                    }
+                    auto picked = result.unwrap();
+                    if (!picked.has_value()) {
+                        return;
+                    }
+                    auto sourcePath = picked.value();
+                    std::error_code ec;
+                    if (!std::filesystem::exists(destDir, ec)) {
+                        std::filesystem::create_directories(destDir, ec);
+                    }
+                    auto destPath = destDir / sourcePath.filename();
+                    if (std::filesystem::exists(destPath, ec)) {
+                        int suffix = 1;
+                        auto stem = sourcePath.stem();
+                        auto ext = sourcePath.extension();
+                        while (std::filesystem::exists(destDir / (stem.string() + "_" + std::to_string(suffix) + ext.string()), ec)) {
+                            ++suffix;
+                        }
+                        destPath = destDir / (stem.string() + "_" + std::to_string(suffix) + ext.string());
+                    }
+                    std::filesystem::copy_file(sourcePath, destPath, std::filesystem::copy_options::overwrite_existing, ec);
+                    if (ec) {
+                        Notification::create(
+                            fmt::format("Import failed: {}", ec.message()),
+                            NotificationIcon::Error
+                        )->show();
+                        return;
+                    }
+                    Notification::create(
+                        fmt::format("Imported {}", toasty::pathToUtf8(destPath.filename())),
+                        NotificationIcon::Success
+                    )->show();
+                    if (auto* eng = ReplayEngine::get()) {
+                        eng->reloadMacroList();
+                    }
+                }
+            );
+        }
+
+        if (Widgets::StyledButton("Open Folder", ImVec2(-1, 28), theme, anim)) {
+            if (std::filesystem::exists(replayDir) || std::filesystem::create_directory(replayDir))
+                utils::file::openFolder(replayDir);
+        }
     }
 
     if (replayConvertRunning && replayConvertFuture.valid() &&
@@ -2416,7 +2580,42 @@ void MenuInterface::drawReplayTab() {
     ImGui::Dummy(ImVec2(0, 2));
     Widgets::SectionHeader("Needs Conversion", theme);
 
-    float convertListH = std::max(60.0f, std::min(150.0f, (float)engine->foreignReplays.size() * 28.0f + listPadY * 2.0f));
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputTextWithHint("##foreignSearch", trString("Search...").c_str(), foreignSearchBuffer, sizeof(foreignSearchBuffer))) {
+        foreignCurrentPage = 0;
+    }
+    ImGui::Dummy(ImVec2(0, 4));
+
+    std::vector<toasty::conversion::DetectedReplay> filteredForeign;
+    std::string foreignSearchLower = foreignSearchBuffer;
+    std::transform(foreignSearchLower.begin(), foreignSearchLower.end(), foreignSearchLower.begin(), ::tolower);
+    for (auto const& entry : engine->foreignReplays) {
+        std::string nameLower = entry.filename;
+        std::transform(nameLower.begin(), nameLower.end(), nameLower.begin(), ::tolower);
+        if (foreignSearchLower.empty() || nameLower.find(foreignSearchLower) != std::string::npos) {
+            filteredForeign.push_back(entry);
+        }
+    }
+
+    int totalForeign = (int)filteredForeign.size();
+    int totalForeignPages = (totalForeign + replayPageSizeConversion - 1) / replayPageSizeConversion;
+    if (totalForeignPages == 0) totalForeignPages = 1;
+    if (foreignCurrentPage >= totalForeignPages) foreignCurrentPage = totalForeignPages - 1;
+    if (foreignCurrentPage < 0) foreignCurrentPage = 0;
+
+    ImGui::BeginGroup();
+    if (ImGui::ArrowButton("##prevForeignPage", ImGuiDir_Up) && foreignCurrentPage > 0) foreignCurrentPage--;
+    ImGui::SameLine();
+    auto foreignPageText = trFormat("Page {current} / {total}",
+        fmt::arg("current", foreignCurrentPage + 1),
+        fmt::arg("total", totalForeignPages));
+    ImGui::TextUnformatted(foreignPageText.c_str());
+    ImGui::SameLine();
+    if (ImGui::ArrowButton("##nextForeignPage", ImGuiDir_Down) && foreignCurrentPage < totalForeignPages - 1) foreignCurrentPage++;
+    ImGui::EndGroup();
+    ImGui::Dummy(ImVec2(0, 8));
+
+    float convertListH = std::max(60.0f, std::min(150.0f, (float)filteredForeign.size() * 28.0f + listPadY * 2.0f));
     ImVec2 convertListPos = ImGui::GetCursorScreenPos();
     float convertListW = ImGui::GetContentRegionAvail().x;
     drawSolidRect(ImGui::GetWindowDrawList(), convertListPos, ImVec2(convertListPos.x + convertListW, convertListPos.y + convertListH), theme.cornerRadius, theme, 0.42f);
@@ -2427,14 +2626,17 @@ void MenuInterface::drawReplayTab() {
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + listPadX);
     ImGui::Dummy(ImVec2(0, listPadY));
 
-    if (engine->foreignReplays.empty()) {
+    if (filteredForeign.empty()) {
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + listPadX);
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 0.4f));
         imguiTextTr("No old macros found");
         ImGui::PopStyleColor();
     }
 
-    for (auto const& entry : engine->foreignReplays) {
+    int foreignStartIdx = foreignCurrentPage * replayPageSizeConversion;
+    int foreignEndIdx = std::min(foreignStartIdx + replayPageSizeConversion, totalForeign);
+    for (int foreignIdx = foreignStartIdx; foreignIdx < foreignEndIdx; ++foreignIdx) {
+        auto const& entry = filteredForeign[foreignIdx];
         auto pathKey = toasty::conversion::normalizedPathKey(entry.path);
         bool selected = replayConvertSelectedPath == pathKey;
         bool converted = entry.converted || engine->convertedForeignReplaySources.count(pathKey) > 0;
@@ -2560,7 +2762,7 @@ void MenuInterface::drawReplayTab() {
             }
             if (convertClicked && canStartConversion) {
                 auto sourcePath = selectedForeign->path;
-                auto target = replayConvertTargetTTR ? toasty::conversion::ConversionTarget::TTR : toasty::conversion::ConversionTarget::GDR;
+                auto target = replayConvertTargetTTR ? toasty::conversion::ConversionTarget::TTR3 : toasty::conversion::ConversionTarget::GDR;
                 std::string requestedName = replayConvertNameBuffer;
                 std::string author = GJAccountManager::get() ? GJAccountManager::get()->m_username : "";
                 auto outputDirectory = getReplayDirectoryPath();
@@ -2670,10 +2872,8 @@ void MenuInterface::drawReplayTab() {
             ImGui::TextUnformatted(anchorsText.c_str());
         }
 
-
     }
 
-    // Keybinds for replay control
     ImGui::Dummy(ImVec2(0, 12));
     Widgets::SectionHeader("Keybinds", theme);
     Widgets::KeybindButton("Toggle Playback", &keybinds.replayToggle, theme, anim);
@@ -2699,6 +2899,31 @@ void MenuInterface::drawToolsTab() {
             TrajectoryPredictionService::get().markDirty();
         }
     }
+
+    ImGui::Dummy(ImVec2(0, 8));
+    Widgets::SectionHeader("Respawn", theme);
+    ImGui::PushStyleColor(ImGuiCol_Text, theme.textSecondary);
+    ImGui::TextWrapped("Set delay in milliseconds between death and respawn. 0 = instant. Max 10000 ms (10s).");
+    ImGui::PopStyleColor();
+    ImGui::Dummy(ImVec2(0, 4));
+    {
+        bool changed = Widgets::ToggleSwitch("Override Respawn Delay", &engine->respawnTimeOverrideEnabled, theme, anim);
+        if (changed) {
+            Mod::get()->setSavedValue("hack_respawn_override_enabled", engine->respawnTimeOverrideEnabled);
+        }
+    }
+    if (!engine->respawnTimeOverrideEnabled) ImGui::BeginDisabled();
+    ImGui::Dummy(ImVec2(0, 4));
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 90);
+    if (ImGui::InputInt("##respawn_ms", &engine->respawnTimeOverrideMs, 50, 250)) {
+        engine->respawnTimeOverrideMs = std::clamp(engine->respawnTimeOverrideMs, 0, 10000);
+    }
+    ImGui::SameLine(0, 6);
+    if (Widgets::StyledButton("Apply###respawn", ImVec2(78, 28), theme, anim)) {
+        engine->respawnTimeOverrideMs = std::clamp(engine->respawnTimeOverrideMs, 0, 10000);
+        Mod::get()->setSavedValue("hack_respawn_ms", engine->respawnTimeOverrideMs);
+    }
+    if (!engine->respawnTimeOverrideEnabled) ImGui::EndDisabled();
 
     ImGui::Dummy(ImVec2(0, 8));
     Widgets::SectionHeader("Speed Control", theme);
@@ -2755,8 +2980,9 @@ void MenuInterface::drawHacksTab() {
     if (Widgets::ModuleCardBegin("Safe Mode", "Prevents stats and percentage gain",
         &engine->protectedMode, theme, anim, &keybinds.safeMode)) {
         Widgets::ToggleSwitch("Auto-Enable While Recording / Playing", &engine->autoSafeMode, theme, anim);
-        ImGui::TextColored(ImVec4(theme.textSecondary),
-            "Force Safe Mode on whenever a macro is recording or playing back, even if the toggle above is off.");
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(theme.textSecondary));
+        ImGui::TextWrapped("Force Safe Mode on whenever a macro is recording or playing back, even if the toggle above is off.");
+        ImGui::PopStyleColor();
         Widgets::ModuleCardEnd();
     }
 
@@ -3055,6 +3281,20 @@ static bool videoCodecIsGpu(const std::string& codec) {
         || codec.find("_qsv")  != std::string::npos;
 }
 
+static std::filesystem::path resolveProbeFfmpegPath() {
+    auto ffmpegSetting = Mod::get()->getSettingValue<std::filesystem::path>("ffmpeg_path");
+    if (!ffmpegSetting.empty()) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(ffmpegSetting, ec)) return ffmpegSetting;
+    }
+#ifdef GEODE_IS_WINDOWS
+    wchar_t found[MAX_PATH] = {};
+    if (SearchPathW(nullptr, L"ffmpeg.exe", nullptr, MAX_PATH, found, nullptr) > 0)
+        return std::filesystem::path(found);
+#endif
+    return {};
+}
+
 struct KnownVideoEncoder {
     const char*       name;
     RenderCodecFamily family;
@@ -3127,7 +3367,7 @@ void MenuInterface::drawRenderPresetsSection() {
             if (preset) {
                 if (isExp) {
                     expConfig = preset->toRenderConfig();
-                    expConfig.gpuEncoder = probeGpuEncoder(expConfig.codecFamily);
+                    expConfig.gpuEncoder = probeGpuEncoder(expConfig.codecFamily, resolveProbeFfmpegPath());
                     snprintf(expRenderFpsBuf, sizeof(expRenderFpsBuf), "%u", expConfig.fps);
                     {
                         auto rp = resolve(expConfig);
@@ -3275,6 +3515,7 @@ void MenuInterface::drawRenderDisplaySection() {
         bool isLossless = expConfig.tier == RenderQualityTier::Lossless;
         bool customVideoFilter = expAdvVideoArgsBuf[0]
             && strcmp(expAdvVideoArgsBuf, kDefaultVideoArgs) != 0;
+        bool apiLimited = resolveProbeFfmpegPath().empty();
 
         ImGui::BeginDisabled(rendering);
         if (Widgets::ToggleSwitch("Pulse Fix", &engine->pulseFix, theme, anim))
@@ -3288,17 +3529,24 @@ void MenuInterface::drawRenderDisplaySection() {
             ImGui::EndTooltip();
         }
 
-        ImGui::BeginDisabled(rendering || isLossless || customVideoFilter);
+        ImGui::BeginDisabled(rendering || isLossless || customVideoFilter || apiLimited);
         if (Widgets::ToggleSwitch("Color Fix", &expConfig.colorFix, theme, anim))
             saveRenderConfig(expConfig);
         ImGui::EndDisabled();
+        if (apiLimited) {
+            ImGui::SameLine(0, 8.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
+            ImGui::TextUnformatted("[needs ffmpeg.exe]");
+            ImGui::PopStyleColor();
+        }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
             ImGui::BeginTooltip();
             ImGui::PushTextWrapPos(320.0f);
             ImGui::TextUnformatted("Tags the video with the BT.709 color matrix so players and YouTube "
                                    "don't misread it as BT.601 (which dulls/shifts colors, greens especially). "
                                    "Makes the recording match in-game colors. Works on the GPU (NV12) path "
-                                   "with no speed cost. Enable before rendering.");
+                                   "with no speed cost. Enable before rendering. Needs ffmpeg.exe - the "
+                                   "FFmpeg API mod always uses the RGB path, where this has no effect.");
             ImGui::PopTextWrapPos();
             ImGui::EndTooltip();
         }
@@ -3413,7 +3661,6 @@ void MenuInterface::drawRenderTab() {
     auto* mod = Mod::get();
     Renderer& r = engine->renderer;
 
-
     struct ResPreset { const char* name; int width; int height; };
     static const ResPreset presets[] = {
         { "720p  (1280x720)",   1280,  720 },
@@ -3478,7 +3725,6 @@ void MenuInterface::drawRenderTab() {
     if (ImGui::InputText("##renderFPS", renderFpsBuf, sizeof(renderFpsBuf), ImGuiInputTextFlags_CharsDecimal))
         mod->setSavedValue("render_fps", (int64_t)std::atoi(renderFpsBuf));
 
-    
     if (showAdvancedWarning) {
         ImVec2 center = ImGui::GetMainViewport()->GetCenter();
         ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
@@ -3502,7 +3748,6 @@ void MenuInterface::drawRenderTab() {
 
         float btnW = (ImGui::GetContentRegionAvail().x - 12) * 0.5f;
 
-        
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.55f, 0.20f, 0.85f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.65f, 0.25f, 0.95f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.12f, 0.45f, 0.16f, 1.0f));
@@ -3523,14 +3768,13 @@ void MenuInterface::drawRenderTab() {
 
         ImGui::SameLine(0, 12);
 
-
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.60f, 0.15f, 0.15f, 0.85f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72f, 0.20f, 0.20f, 0.95f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.50f, 0.10f, 0.10f, 1.0f));
         auto noText = trString("No");
         if (ImGui::Button(noText.c_str(), ImVec2(btnW, 34))) {
             showAdvancedWarning = false;
-            
+
             snprintf(renderCodecBuf, sizeof(renderCodecBuf), "%s", backupCodecBuf);
             snprintf(renderBitrateBuf, sizeof(renderBitrateBuf), "%s", backupBitrateBuf);
             snprintf(renderExtBuf, sizeof(renderExtBuf), "%s", backupExtBuf);
@@ -3572,6 +3816,14 @@ void MenuInterface::drawRenderTab() {
 
     ImGui::Dummy(ImVec2(0, 8));
     Widgets::SectionHeader("Encoding", theme);
+
+    bool exeAvailable = !resolveProbeFfmpegPath().empty();
+    if (!exeAvailable) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.70f, 0.20f, 1.0f));
+        imguiTextWrappedTr("[!] No ffmpeg.exe found. Built-in FFmpeg API is limited to MP4, H.264/H.265/AV1, and AAC audio. Others are unavailable. Set an ffmpeg.exe path for full features.");
+        ImGui::PopStyleColor();
+        ImGui::Dummy(ImVec2(0, 4));
+    }
 
     imguiTextTr("Codec");
     ImGui::SameLine(inputW);
@@ -3635,6 +3887,7 @@ void MenuInterface::drawRenderTab() {
         imguiTextTr("Audio Codec");
         ImGui::SameLine(inputW);
         ImGui::SetNextItemWidth(-1);
+        ImGui::BeginDisabled(!exeAvailable);
         if (ImGui::BeginCombo("##renderACodecCombo", kAudioCodecLabels[acodecIdx])) {
             for (int i = 0; kAudioCodecIds[i]; ++i) {
                 bool sel = (acodecIdx == i);
@@ -3656,6 +3909,7 @@ void MenuInterface::drawRenderTab() {
             }
             ImGui::EndCombo();
         }
+        ImGui::EndDisabled();
     }
 
     imguiTextTr("Audio Args");
@@ -3716,10 +3970,11 @@ void MenuInterface::drawRenderTab() {
         ImGui::PopStyleColor();
     }
 
-    for (auto& entry : renderFiles) {
+    for (int i = 0; i < (int)renderFiles.size(); i++) {
+        auto& entry = renderFiles[i];
         std::string name = toasty::pathToUtf8(entry.path().stem());
         std::string ext = toasty::pathToUtf8(entry.path().extension());
-        ImGui::PushID(name.c_str());
+        ImGui::PushID(i);
 
         float rowH = ImGui::GetTextLineHeight() + 8.0f;
         float fullRowW = ImGui::GetContentRegionAvail().x;
@@ -4303,6 +4558,45 @@ void MenuInterface::drawSettingsTab() {
     Widgets::ToggleSwitch("Ambient Background", &ambientWavesEnabled, theme, anim);
 
     ImGui::Dummy(ImVec2(0, 12));
+    Widgets::SectionHeader("Recording Format", theme);
+    {
+        auto chooseRecordingFormat = [&](ReplayEngine::RecordingFormat format) {
+            if (eng->selectedRecordingFormat == format) {
+                return;
+            }
+            eng->selectedRecordingFormat = format;
+            eng->applyRecordingFormatSelection();
+            Mod::get()->setSavedValue("eng_recording_format", static_cast<int>(format));
+        };
+
+        if (eng->engineMode != MODE_DISABLED) ImGui::BeginDisabled();
+        float formatPillGap = 6.0f;
+        float formatPillW = std::max(84.0f, (ImGui::GetContentRegionAvail().x - formatPillGap * 2.0f) / 3.0f);
+        if (Widgets::PillButton("TTR3", eng->selectedRecordingFormat == ReplayEngine::RecordingFormat::TTR3, formatPillW, theme, anim)) {
+            chooseRecordingFormat(ReplayEngine::RecordingFormat::TTR3);
+        }
+        ImGui::SameLine(0, formatPillGap);
+        if (Widgets::PillButton("GDR2", eng->selectedRecordingFormat == ReplayEngine::RecordingFormat::GDR2, formatPillW, theme, anim)) {
+            chooseRecordingFormat(ReplayEngine::RecordingFormat::GDR2);
+        }
+        ImGui::SameLine(0, formatPillGap);
+        if (Widgets::PillButton("GDR", eng->selectedRecordingFormat == ReplayEngine::RecordingFormat::GDR, formatPillW, theme, anim)) {
+            chooseRecordingFormat(ReplayEngine::RecordingFormat::GDR);
+        }
+        if (eng->engineMode != MODE_DISABLED) ImGui::EndDisabled();
+
+        ImGui::PushStyleColor(ImGuiCol_Text, theme.textSecondary);
+        char const* formatHint =
+            eng->selectedRecordingFormat == ReplayEngine::RecordingFormat::TTR3
+                ? "Native format (.ttr3). Lossless, supports all accuracy modes and persistence attempts."
+                : (eng->selectedRecordingFormat == ReplayEngine::RecordingFormat::GDR2
+                    ? "Binary GDR (.gdr). Compatible with xdBot / MegaHack / Silicate."
+                    : "JSON GDR (.gdr.json). Human-readable, larger file size.");
+        imguiTextWrappedTr(formatHint);
+        ImGui::PopStyleColor();
+    }
+
+    ImGui::Dummy(ImVec2(0, 12));
     Widgets::SectionHeader("Input Accuracy", theme);
 
     bool cbsEnabled = eng->selectedAccuracyMode == AccuracyMode::CBS;
@@ -4372,7 +4666,7 @@ void MenuInterface::drawSettingsTab() {
     ImGui::Dummy(ImVec2(0, 12));
     Widgets::SectionHeader("Advanced", theme);
 
-    Widgets::ModuleCard("FastPlayback", "Start playback without restarting the level", &eng->fastPlayback, theme, anim);
+    Widgets::ModuleCard("Instant Reset", "Reset the level and start playback immediately. When off, playback waits until the player dies.", &eng->fastPlayback, theme, anim);
     if (Widgets::ModuleCard("Autosave", "Automatically save completed recordings", &eng->completionAutosave, theme, anim)) {
         if (eng->completionAutosave && eng->persistenceMode) {
             eng->setPersistenceMode(false);
@@ -4740,7 +5034,6 @@ void MenuInterface::drawOnlineTab() {
     auto uploadRestriction = online->getRestrictionMessage(true);
     auto issueRestriction = online->getRestrictionMessage(false);
 
-    
     Widgets::SectionHeader("Discord Account", theme);
     ImGui::Dummy(ImVec2(0, 4));
 
@@ -4827,7 +5120,6 @@ void MenuInterface::drawOnlineTab() {
         }
     }
 
-    
     ImGui::Dummy(ImVec2(0, 12));
     Widgets::SectionHeader("Upload Macro", theme);
     ImGui::Dummy(ImVec2(0, 4));
@@ -4839,7 +5131,7 @@ void MenuInterface::drawOnlineTab() {
         imguiTextWrappedTr("No saved macros found.");
         ImGui::PopStyleColor();
     } else {
-        
+
         if (selectedUploadMacro >= static_cast<int>(macros.size()))
             selectedUploadMacro = -1;
 
@@ -4875,7 +5167,7 @@ void MenuInterface::drawOnlineTab() {
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
         if (ImGui::BeginCombo("##macro_select", preview)) {
             for (int i = 0; i < static_cast<int>(macros.size()); i++) {
-                
+
                 if (engine->incompatibleMacros.count(macros[i])) continue;
 
                 bool selected = (selectedUploadMacro == i);
@@ -4932,7 +5224,6 @@ void MenuInterface::drawOnlineTab() {
         ImGui::PopStyleColor();
     }
 
-    
     if (!online->uploadResultMsg.empty() && online->uploadResultMsg != uploadRestriction) {
         ImGui::Dummy(ImVec2(0, 4));
         ImVec4 color = (online->uploadState == OnlineClient::SUCCESS)
@@ -4945,7 +5236,6 @@ void MenuInterface::drawOnlineTab() {
         ImGui::PopStyleColor();
     }
 
-    
     ImGui::Dummy(ImVec2(0, 12));
     Widgets::SectionHeader("Report Issue", theme);
     ImGui::Dummy(ImVec2(0, 4));
@@ -5000,7 +5290,6 @@ void MenuInterface::drawOnlineTab() {
         ImGui::PopStyleColor();
     }
 
-    
     if (!online->issueResultMsg.empty() && online->issueResultMsg != issueRestriction) {
         ImGui::Dummy(ImVec2(0, 4));
         ImVec4 color = (online->issueState == OnlineClient::SUCCESS)
@@ -5087,6 +5376,8 @@ void MenuInterface::saveSettings() {
     mod->setSavedValue("hack_disable_shaders", eng->disableShaders);
     mod->setSavedValue("hack_no_mirror_rec_only", eng->noMirrorRecordingOnly);
     mod->setSavedValue("hack_fast_playback", eng->fastPlayback);
+    mod->setSavedValue("hack_respawn_override_enabled", eng->respawnTimeOverrideEnabled);
+    mod->setSavedValue("hack_respawn_ms", eng->respawnTimeOverrideMs);
 
     auto* ac = Autoclicker::get();
     mod->setSavedValue("ac_enabled", ac->enabled);
@@ -5104,6 +5395,7 @@ void MenuInterface::saveSettings() {
     mod->setSavedValue("eng_tick_rate", (float)eng->tickRate);
     mod->setSavedValue("eng_speed", (float)eng->gameSpeed);
     mod->setSavedValue("eng_ttr_mode", eng->ttrMode);
+    mod->setSavedValue("eng_recording_format", static_cast<int>(eng->selectedRecordingFormat));
     mod->setSavedValue("eng_completion_autosave", eng->completionAutosave);
     mod->setSavedValue("eng_persistence_mode", eng->persistenceMode);
 
@@ -5242,12 +5534,19 @@ void MenuInterface::loadRenderSettings() {
 // has to make another one (this is exprimental render engine)
 void MenuInterface::applyRenderPreset(RenderPreset const& preset) {
     auto* mod = Mod::get();
+    std::string effCodec   = preset.codec;
+    std::string effBitrate = preset.bitrate;
+    if (effCodec.empty() || effBitrate.empty()) {
+        auto rp = resolve(preset.toRenderConfig());
+        if (effCodec.empty())   effCodec   = rp.codec;
+        if (effBitrate.empty()) effBitrate = std::to_string(std::max<int64_t>(1, rp.apiBitrate / 1000000));
+    }
 
     snprintf(renderWidthBuf,      sizeof(renderWidthBuf),      "%d",  preset.width);
     snprintf(renderHeightBuf,     sizeof(renderHeightBuf),     "%d",  preset.height);
     snprintf(renderFpsBuf,        sizeof(renderFpsBuf),        "%d",  preset.fps);
-    snprintf(renderCodecBuf,      sizeof(renderCodecBuf),      "%s",  preset.codec.c_str());
-    snprintf(renderBitrateBuf,    sizeof(renderBitrateBuf),    "%s",  preset.bitrate.c_str());
+    snprintf(renderCodecBuf,      sizeof(renderCodecBuf),      "%s",  effCodec.c_str());
+    snprintf(renderBitrateBuf,    sizeof(renderBitrateBuf),    "%s",  effBitrate.c_str());
     snprintf(renderExtBuf,        sizeof(renderExtBuf),        "%s",  preset.ext.c_str());
     snprintf(renderArgsBuf,       sizeof(renderArgsBuf),       "%s",  preset.extraArgs.c_str());
     snprintf(renderVideoArgsBuf,  sizeof(renderVideoArgsBuf),  "%s",  preset.videoArgs.c_str());
@@ -5266,8 +5565,8 @@ void MenuInterface::applyRenderPreset(RenderPreset const& preset) {
     mod->setSavedValue("render_width",              (int64_t)preset.width);
     mod->setSavedValue("render_height",             (int64_t)preset.height);
     mod->setSavedValue("render_fps",                (int64_t)preset.fps);
-    mod->setSavedValue("render_codec",              preset.codec);
-    mod->setSavedValue("render_bitrate",            preset.bitrate);
+    mod->setSavedValue("render_codec",              effCodec);
+    mod->setSavedValue("render_bitrate",            effBitrate);
     mod->setSavedValue("render_file_extension",     preset.ext);
     mod->setSavedValue("render_args",               preset.extraArgs);
     mod->setSavedValue("render_video_args",         preset.videoArgs);
@@ -5382,7 +5681,7 @@ void MenuInterface::loadExpRenderSettings() {
         if (expProbedVideoCodecs.empty()) {
             for (auto fam : { RenderCodecFamily::H264, RenderCodecFamily::H265,
                               RenderCodecFamily::AV1, RenderCodecFamily::VP9 }) {
-                auto gpu = probeGpuEncoder(fam);
+                auto gpu = probeGpuEncoder(fam, probeExe);
                 if (!gpu.empty()) expProbedVideoCodecs.push_back(gpu);
             }
             for (const char* c : { "libx264", "libx264rgb", "libx265", "libsvtav1" })
@@ -5701,7 +6000,7 @@ void MenuInterface::drawExpVideoCodecPicker(bool ffmpegExeAvail, const std::stri
                         expConfig.useGpu     = true;
                         expConfig.codec      = std::nullopt;
                     } else {
-                        expConfig.gpuEncoder = probeGpuEncoder(f.fam);
+                        expConfig.gpuEncoder = probeGpuEncoder(f.fam, resolveProbeFfmpegPath());
                         expConfig.useGpu     = false;
                         expConfig.codec      = std::string(e->name);
                     }
@@ -5750,7 +6049,7 @@ void MenuInterface::drawExpRenderTab() {
         loadExpRenderSettings();
 
     if (!expGpuProbed) {
-        expConfig.gpuEncoder = probeGpuEncoder(expConfig.codecFamily);
+        expConfig.gpuEncoder = probeGpuEncoder(expConfig.codecFamily, resolveProbeFfmpegPath());
         expGpuProbed = true;
     }
 
@@ -5910,9 +6209,7 @@ void MenuInterface::drawExpRenderTab() {
     bool apiLimited = !ffmpegAvail;
     if (apiLimited) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.78f, 0.15f, 1.0f));
-        ImGui::TextWrapped("[i] FFmpeg API mode - install ffmpeg.exe for full control. CRF, max bitrate, "
-                           "filters, speed tuning and custom audio (AAC only) are disabled; resolution, "
-                           "FPS, quality, codec and container still apply.");
+        ImGui::TextWrapped("[i] FFmpeg API mode - install ffmpeg.exe for full control");
         ImGui::PopStyleColor();
         ImGui::Dummy(ImVec2(0, 4));
     }
@@ -6104,7 +6401,7 @@ void MenuInterface::drawExpRenderTab() {
             else expConfig.crf = std::nullopt;
             saveRenderConfig(expConfig);
         }
-        advInput("Max Bitrate",  "##expAdvBitrate",  expAdvMaxBitrateBuf, sizeof(expAdvMaxBitrateBuf), apiLimited);
+        advInput("Max Bitrate",  "##expAdvBitrate",  expAdvMaxBitrateBuf, sizeof(expAdvMaxBitrateBuf));
         if (ImGui::IsItemDeactivatedAfterEdit()) {
             expConfig.maxBitrate = expAdvMaxBitrateBuf[0] ? std::optional<std::string>(expAdvMaxBitrateBuf) : std::nullopt;
             saveRenderConfig(expConfig);
@@ -6119,12 +6416,12 @@ void MenuInterface::drawExpRenderTab() {
             ImGui::TextWrapped("[!] Unrecognized container. Supported: .mp4  .mkv  .wmv  .mov  .m4v");
             ImGui::PopStyleColor();
         }
-        advInput("Extra Args",   "##expAdvArgs",     expAdvExtraArgsBuf,  sizeof(expAdvExtraArgsBuf), apiLimited);
+        advInput("Extra Args",   "##expAdvArgs",     expAdvExtraArgsBuf,  sizeof(expAdvExtraArgsBuf));
         if (ImGui::IsItemDeactivatedAfterEdit()) {
             expConfig.extraArgs = expAdvExtraArgsBuf[0] ? std::optional<std::string>(expAdvExtraArgsBuf) : std::nullopt;
             saveRenderConfig(expConfig);
         }
-        advInput("Video Filter", "##expAdvVArgs",    expAdvVideoArgsBuf,  sizeof(expAdvVideoArgsBuf), apiLimited);
+        advInput("Video Filter", "##expAdvVArgs",    expAdvVideoArgsBuf,  sizeof(expAdvVideoArgsBuf));
         if (ImGui::IsItemDeactivatedAfterEdit()) {
             if (!expAdvVideoArgsBuf[0] && expConfig.qualityColorspace)
                 snprintf(expAdvVideoArgsBuf, sizeof(expAdvVideoArgsBuf), "%s", kDefaultVideoArgs);
@@ -6190,7 +6487,7 @@ void MenuInterface::drawExpRenderTab() {
 
             drawExpAudioCodecPicker(ffmpegAvail);
         }
-        advInput("Audio Args",   "##expAdvAArgs",    expAdvAudioArgsBuf,  sizeof(expAdvAudioArgsBuf), apiLimited);
+        advInput("Audio Args",   "##expAdvAArgs",    expAdvAudioArgsBuf,  sizeof(expAdvAudioArgsBuf));
         if (ImGui::IsItemDeactivatedAfterEdit()) {
             expConfig.audioArgs = expAdvAudioArgsBuf[0] ? std::optional<std::string>(expAdvAudioArgsBuf) : std::nullopt;
             saveRenderConfig(expConfig);
@@ -6217,7 +6514,7 @@ void MenuInterface::drawExpRenderTab() {
                 ImGui::TextUnformatted("Tip: Install ffmpeg.exe for a better experience");
                 ImGui::PopStyleColor();
                 ImGui::Dummy(ImVec2(0, 2));
-                ImGui::TextWrapped("ffmpeg.exe enables custom audio codecs during rendering.\nSet the path in Settings > ffmpeg_path.");
+                ImGui::TextWrapped("ffmpeg.exe enables custom audio codecs during rendering.\nAlso more features!");
                 ImGui::EndPopup();
             }
         }
@@ -6525,11 +6822,27 @@ void MenuInterface::loadSettings() {
     eng->disableShaders = mod->getSavedValue<bool>("hack_disable_shaders", false);
     eng->noMirrorRecordingOnly = mod->getSavedValue<bool>("hack_no_mirror_rec_only", false);
     eng->fastPlayback = mod->getSavedValue<bool>("hack_fast_playback", false);
+    eng->respawnTimeOverrideEnabled = mod->getSavedValue<bool>("hack_respawn_override_enabled", false);
+    eng->respawnTimeOverrideMs = std::clamp(mod->getSavedValue<int>("hack_respawn_ms", 1000), 0, 10000);
     eng->selectedAccuracyMode = sanitizeAccuracyMode(mod->getSavedValue<int>("eng_accuracy_mode", 0));
     eng->tickRate = mod->getSavedValue<float>("eng_tick_rate", 240.f);
     eng->gameSpeed = mod->getSavedValue<float>("eng_speed", 1.0f);
     eng->pulseFix = mod->getSavedValue<bool>("render_pulse_fix", false);
     eng->ttrMode = mod->getSavedValue<bool>("eng_ttr_mode", true);
+    {
+        int savedFormat = mod->getSavedValue<int>("eng_recording_format", static_cast<int>(ReplayEngine::RecordingFormat::TTR3));
+        switch (savedFormat) {
+            case static_cast<int>(ReplayEngine::RecordingFormat::GDR2):
+                eng->selectedRecordingFormat = ReplayEngine::RecordingFormat::GDR2;
+                break;
+            case static_cast<int>(ReplayEngine::RecordingFormat::GDR):
+                eng->selectedRecordingFormat = ReplayEngine::RecordingFormat::GDR;
+                break;
+            default:
+                eng->selectedRecordingFormat = ReplayEngine::RecordingFormat::TTR3;
+                break;
+        }
+    }
     eng->completionAutosave = mod->getSavedValue<bool>("eng_completion_autosave", true);
     eng->persistenceMode = mod->getSavedValue<bool>("eng_persistence_mode", false);
     if (eng->persistenceMode) {
@@ -6695,6 +7008,18 @@ void MenuInterface::drawInterface() {
     if (engine) engine->processHotkeys();
 
     float dt = ImGui::GetIO().DeltaTime;
+
+    if (toasty::frontend::isCocos()) {
+        OnlineClient::get()->update(dt);
+        if (shown) {
+            shown = false;
+            anim.opening = false;
+            anim.closing = false;
+            anim.openProgress = 0.0f;
+        }
+        return;
+    }
+
     anim.update(dt);
 
     if (anim.closing && anim.openProgress <= 0.0f) {
