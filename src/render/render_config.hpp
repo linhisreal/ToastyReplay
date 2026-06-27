@@ -36,6 +36,10 @@ struct RenderConfig {
     bool  colorFix          = true;
     bool  preferSpeed       = false;
 
+    float superSample       = 1.f;    // 1.0 = off; 1.5 / 2.0 = SSAA factor
+    bool  tenBit            = false;
+    int   sharpen           = 0;
+
     // nullopt = use tier defaults
     std::optional<std::string> codec;
     std::optional<int>         crf;
@@ -61,6 +65,9 @@ struct ResolvedEncodeParams {
     std::string ext;
     std::string maxBitrate;  // empty = no cap
     int64_t     apiBitrate;  // bps for API path
+    float       superSample = 1.f;
+    bool        tenBit      = false;
+    std::string pixFmt;                // resolved -pix_fmt (yuv420p / yuv420p10le / rgb24)
 };
 
 std::string              probeGpuEncoder(RenderCodecFamily family = RenderCodecFamily::H264,

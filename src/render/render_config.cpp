@@ -349,6 +349,9 @@ void saveRenderConfig(const RenderConfig& cfg) {
     mod->setSavedValue("exp_render_adv_audio_codec",    cfg.audioCodec.value_or(""));
     mod->setSavedValue("exp_render_adv_ext",            cfg.ext.value_or(""));
     mod->setSavedValue("exp_render_codec_family",       static_cast<int64_t>(cfg.codecFamily));
+    mod->setSavedValue("exp_render_supersample",        static_cast<double>(cfg.superSample));
+    mod->setSavedValue("exp_render_10bit",              cfg.tenBit);
+    mod->setSavedValue("exp_render_sharpen",            static_cast<int64_t>(cfg.sharpen));
 }
 
 RenderConfig loadRenderConfig() {
@@ -406,6 +409,12 @@ RenderConfig loadRenderConfig() {
 
     auto advExt = mod->getSavedValue<std::string>("exp_render_adv_ext", "");
     if (!advExt.empty()) cfg.ext = advExt;
+
+    cfg.superSample = static_cast<float>(
+        std::clamp(mod->getSavedValue<double>("exp_render_supersample", 1.0), 1.0, 2.0));
+    cfg.tenBit      = mod->getSavedValue<bool>("exp_render_10bit", false);
+    cfg.sharpen     = static_cast<int>(
+        std::clamp<int64_t>(mod->getSavedValue<int64_t>("exp_render_sharpen", 0), 0, 100));
 
     return cfg;
 }
