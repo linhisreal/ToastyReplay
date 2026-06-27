@@ -68,6 +68,7 @@ struct ResolvedEncodeParams {
     float       superSample = 1.f;
     bool        tenBit      = false;
     std::string pixFmt;                // resolved -pix_fmt (yuv420p / yuv420p10le / rgb24)
+    int         sharpen     = 0;       // 0 = off; 1..100 CAS strength (exe -vf only)
 };
 
 std::string              probeGpuEncoder(RenderCodecFamily family = RenderCodecFamily::H264,

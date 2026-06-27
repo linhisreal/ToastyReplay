@@ -6417,6 +6417,25 @@ void MenuInterface::drawExpRenderTab() {
     }
 
     {
+        bool sharpenCapable = !isLossless && !apiLimited;
+        imguiTextTrTip("Sharpen", "Contrast-adaptive sharpening of the output. Needs ffmpeg.exe.");
+        ImGui::SameLine(inputW);
+        ImGui::SetNextItemWidth(-1);
+        ImGui::BeginDisabled(!sharpenCapable);
+        int sharpen = expConfig.sharpen;
+        if (ImGui::SliderInt("##expSharpen", &sharpen, 0, 100, sharpen == 0 ? "Off" : "%d")) {
+            expConfig.sharpen = std::clamp(sharpen, 0, 100);
+            saveRenderConfig(expConfig);
+        }
+        ImGui::EndDisabled();
+        if (!sharpenCapable) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
+            ImGui::TextUnformatted(apiLimited ? "[needs ffmpeg.exe]" : "[lossless]");
+            ImGui::PopStyleColor();
+        }
+    }
+
+    {
         static int encodeTimeout = -1;
         if (encodeTimeout < 0)
             encodeTimeout = std::clamp(Mod::get()->getSavedValue<int>("render_encode_timeout", 30), 5, 600);

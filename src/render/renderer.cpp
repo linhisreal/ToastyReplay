@@ -2225,20 +2225,26 @@ void Renderer::runEncodeLoopBody(std::filesystem::path songFile, float songOffse
                 }
 
                 bool nv12Pipe = renderTex.nv12;
-                std::string vfArg;
+                std::string filterChain;
                 std::string colorTags;
                 if (nv12Pipe) {
                     // capture already delivers BT.709 NV12: drop the conversion filter,
                     // keep a user-custom one, and tag the stream BT.709 when Color Fix is on
                     bool userFilter = !rp.videoArgs.empty() && rp.videoArgs != kDefaultVideoArgs;
-                    if (userFilter) vfArg = fmt::format("-vf \"{}\" ", rp.videoArgs);
+                    if (userFilter) filterChain = rp.videoArgs;
                     colorTags = userFilter
                         ? (rp.colorTags.empty() ? "" : rp.colorTags + " ")
                         : (rp.colorFix ? std::string(kFastColorTags) + " " : "");
                 } else {
-                    if (!rp.videoArgs.empty()) vfArg = fmt::format("-vf \"{}\" ", rp.videoArgs);
+                    if (!rp.videoArgs.empty()) filterChain = rp.videoArgs;
                     if (!rp.colorTags.empty()) colorTags = rp.colorTags + " ";
                 }
+                // CAS sharpen finisher: append to whatever -vf graph runs (one filter pass)
+                if (rp.sharpen > 0) {
+                    std::string cas = fmt::format("cas=strength={:.2f}", rp.sharpen / 100.0);
+                    filterChain = filterChain.empty() ? cas : filterChain + "," + cas;
+                }
+                std::string vfArg = filterChain.empty() ? "" : fmt::format("-vf \"{}\" ", filterChain);
                 command = fmt::format(
                     "\"{}\" -y -f rawvideo -pix_fmt {} -s {}x{} -r {} -thread_queue_size 512 -i - -c:v {} {} {} {}{}-an -r {} \"{}\"",
                     toasty::pathToUtf8(ffmpegPath),

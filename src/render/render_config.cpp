@@ -337,6 +337,8 @@ ResolvedEncodeParams resolve(const RenderConfig& cfg) {
         || cfg.height * r.superSample > 8192.f)
         r.superSample = 1.f;
 
+    r.sharpen = isLossless ? 0 : std::clamp(cfg.sharpen, 0, 100);
+
     return r;
 }
 
