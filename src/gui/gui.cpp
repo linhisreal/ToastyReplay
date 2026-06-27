@@ -6392,6 +6392,31 @@ void MenuInterface::drawExpRenderTab() {
     }
 
     {
+        bool tenBitFamily = expConfig.codecFamily == RenderCodecFamily::H265
+                         || expConfig.codecFamily == RenderCodecFamily::AV1
+                         || expConfig.codecFamily == RenderCodecFamily::VP9;
+        bool tenBitCapable = tenBitFamily && !isLossless && !apiLimited;
+        imguiTextTrTip("10-bit", "Encode 10-bit color to kill gradient/glow banding. Needs H.265/AV1/VP9 and ffmpeg.exe.");
+        ImGui::SameLine(inputW);
+        ImGui::BeginDisabled(!tenBitCapable);
+        bool tenBit = expConfig.tenBit;
+        if (Widgets::ToggleSwitch("##tenBitToggle", &tenBit, theme, anim)) {
+            expConfig.tenBit = tenBit;
+            saveRenderConfig(expConfig);
+        }
+        ImGui::EndDisabled();
+        if (!tenBitCapable) {
+            ImGui::SameLine(0, 8.0f);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (22.0f - ImGui::GetTextLineHeight()) * 0.5f);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
+            ImGui::TextUnformatted(apiLimited ? "[needs ffmpeg.exe]"
+                                  : isLossless ? "[lossless]"
+                                  : "[needs H.265/AV1/VP9]");
+            ImGui::PopStyleColor();
+        }
+    }
+
+    {
         static int encodeTimeout = -1;
         if (encodeTimeout < 0)
             encodeTimeout = std::clamp(Mod::get()->getSavedValue<int>("render_encode_timeout", 30), 5, 600);

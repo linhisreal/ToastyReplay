@@ -1031,8 +1031,6 @@ void RenderTexture::begin(bool wantNv12, FrameCaptureService& frameCapture) {
         glBindTexture(GL_TEXTURE_2D, 0);
     }
 
-    // RGB / API path can't downscale for free like the NV12 pass does, so when
-    // supersampling is on give it an output-sized target to blit the SS scene into
     if (!nv12 && sceneWidth > width) {
         glGenTextures(1, &m_dsTex);
         glBindTexture(GL_TEXTURE_2D, m_dsTex);
@@ -1181,9 +1179,6 @@ void RenderTexture::capture(FrameCaptureService& frameCapture, cocos2d::CCNode* 
     if (!pl || !fbo) return;
 
 #ifdef GEODE_IS_WINDOWS
-    // m_dsFbo is non-zero only on the RGB/API path with supersampling on; the NV12
-    // path downscales for free inside runNv12Pass (it samples the SS scene into the
-    // output-sized planes). Either way the readback below is output-sized.
     const bool ssDownscale = m_dsFbo != 0;
     const GLuint rgbReadFbo = ssDownscale ? m_dsFbo : fbo;
 
@@ -1848,9 +1843,10 @@ void Renderer::start() {
     audioCapture.reset();
     m_capturedFrameSet.clear();
     m_capturedSounds.clear();
-    // rgb codecs (lossless libx264rgb) must not go through 4:2:0
+    // rgb codecs (lossless libx264rgb) must not go through 4:2:0.
     bool wantNv12 = m_resolvedParams.has_value() && !usingApi
-        && m_resolvedParams->codec.find("rgb") == std::string::npos;
+        && m_resolvedParams->codec.find("rgb") == std::string::npos
+        && !m_resolvedParams->tenBit;
     renderTex.begin(wantNv12, frameCapture);
     // Memory-bounded queue depth: cap the queued frame bytes instead of the frame count,
     // so a 4K render doesn't balloon the pool (10 RGB frames at 4K is ~248 MB). The pool
