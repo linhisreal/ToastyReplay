@@ -179,6 +179,16 @@ static std::string fasterPreset(RenderCodecFamily family, const std::string& pre
     return preset;
 }
 
+// 10-bit (yuv420p10le) is supported by the H.265 / AV1 / VP9 families across every
+// vendor (codec names are <family>_<vendor>, plus the CPU encoders libx265/libsvtav1/
+// libvpx-vp9). H.264 in standard ffmpeg builds is 8-bit only.
+static bool supportsTenBit(const std::string& codec) {
+    return codec.find("hevc") != std::string::npos
+        || codec.find("265")  != std::string::npos
+        || codec.find("av1")  != std::string::npos
+        || codec.find("vp9")  != std::string::npos;
+}
+
 ResolvedEncodeParams resolve(const RenderConfig& cfg) {
     struct TierParams {
         const char* cpuCodec;
@@ -258,7 +268,9 @@ ResolvedEncodeParams resolve(const RenderConfig& cfg) {
     r.codec      = cfg.codec.value_or(useGpu ? cfg.gpuEncoder : td.cpuCodec);
     r.tuning     = buildEncoderTuning(r.codec, cfg.tier, cfg.preferSpeed && !isLossless);
     r.crf        = cfg.crf.value_or(td.crf);
-    r.extraArgs  = cfg.extraArgs.value_or(isLossless ? "-pix_fmt rgb24" : "-pix_fmt yuv420p");
+    r.tenBit     = cfg.tenBit && !isLossless && supportsTenBit(r.codec);
+    r.pixFmt     = isLossless ? "rgb24" : (r.tenBit ? "yuv420p10le" : "yuv420p");
+    r.extraArgs  = cfg.extraArgs.value_or("-pix_fmt " + r.pixFmt);
 
     // colorspace: an explicit non-default videoArgs override always wins. Otherwise
     // Color Fix tags the stream BT.709 so players don't misread the matrix (the actual
@@ -319,6 +331,14 @@ ResolvedEncodeParams resolve(const RenderConfig& cfg) {
             r.x264Preset = fasterPreset(cfg.codecFamily, r.x264Preset);
     }
 
+    r.superSample = std::clamp(cfg.superSample, 1.f, 2.f);
+    if (cfg.width >= 3840 || cfg.height >= 2160
+        || cfg.width  * r.superSample > 8192.f
+        || cfg.height * r.superSample > 8192.f)
+        r.superSample = 1.f;
+
+    r.sharpen = isLossless ? 0 : std::clamp(cfg.sharpen, 0, 100);
+
     return r;
 }
 
@@ -353,6 +373,9 @@ void saveRenderConfig(const RenderConfig& cfg) {
     mod->setSavedValue("exp_render_cinematic_hide_hud", cfg.cinematicHideHud);
     mod->setSavedValue("exp_render_cinematic_letterbox", static_cast<double>(cfg.cinematicLetterbox));
     mod->setSavedValue("exp_render_cinematic_smoothcam", cfg.cinematicSmoothCam);
+    mod->setSavedValue("exp_render_supersample",        static_cast<double>(cfg.superSample));
+    mod->setSavedValue("exp_render_10bit",              cfg.tenBit);
+    mod->setSavedValue("exp_render_sharpen",            static_cast<int64_t>(cfg.sharpen));
 }
 
 RenderConfig loadRenderConfig() {
@@ -415,6 +438,11 @@ RenderConfig loadRenderConfig() {
     cfg.cinematicHideHud   = mod->getSavedValue<bool>("exp_render_cinematic_hide_hud", true);
     cfg.cinematicLetterbox = static_cast<float>(mod->getSavedValue<double>("exp_render_cinematic_letterbox", 0.0));
     cfg.cinematicSmoothCam = mod->getSavedValue<bool>("exp_render_cinematic_smoothcam", true);
+    cfg.superSample = static_cast<float>(
+        std::clamp(mod->getSavedValue<double>("exp_render_supersample", 1.0), 1.0, 2.0));
+    cfg.tenBit      = mod->getSavedValue<bool>("exp_render_10bit", false);
+    cfg.sharpen     = static_cast<int>(
+        std::clamp<int64_t>(mod->getSavedValue<int64_t>("exp_render_sharpen", 0), 0, 100));
 
     return cfg;
 }

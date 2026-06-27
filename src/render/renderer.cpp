@@ -994,12 +994,15 @@ void RenderTexture::begin(bool wantNv12, FrameCaptureService& frameCapture) {
 
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &old_fbo);
 
+    if (sceneWidth  < width)  sceneWidth  = width;
+    if (sceneHeight < height) sceneHeight = height;
+
     texture = new CCTexture2D();
     {
-        unsigned char* data = static_cast<unsigned char*>(calloc(width * height * 3, 1));
+        unsigned char* data = static_cast<unsigned char*>(calloc(static_cast<size_t>(sceneWidth) * sceneHeight * 3, 1));
         if (!data) return;
-        texture->initWithData(data, kCCTexture2DPixelFormat_RGB888, width, height,
-            CCSize(static_cast<float>(width), static_cast<float>(height)));
+        texture->initWithData(data, kCCTexture2DPixelFormat_RGB888, sceneWidth, sceneHeight,
+            CCSize(static_cast<float>(sceneWidth), static_cast<float>(sceneHeight)));
         free(data);
     }
 
@@ -1026,6 +1029,24 @@ void RenderTexture::begin(bool wantNv12, FrameCaptureService& frameCapture) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
+    if (!nv12 && sceneWidth > width) {
+        glGenTextures(1, &m_dsTex);
+        glBindTexture(GL_TEXTURE_2D, m_dsTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, width, height, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glGenFramebuffers(1, &m_dsFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, m_dsFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_dsTex, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            log::warn("SS downscale FBO incomplete; disabling supersampling for this render");
+            glDeleteFramebuffers(1, &m_dsFbo); m_dsFbo = 0;
+            glDeleteTextures(1, &m_dsTex);     m_dsTex = 0;
+            sceneWidth = width; sceneHeight = height;
+        }
     }
 
     glBindRenderbuffer(GL_RENDERBUFFER, old_rbo);
@@ -1139,6 +1160,8 @@ void RenderTexture::end() {
     }
     m_pboFrameCount = 0;
     destroyNv12Pass();
+    if (m_dsFbo) { glDeleteFramebuffers(1, &m_dsFbo); m_dsFbo = 0; }
+    if (m_dsTex) { glDeleteTextures(1, &m_dsTex);     m_dsTex = 0; }
     if (fbo) {
         glDeleteFramebuffers(1, &fbo);
         fbo = 0;
@@ -1156,7 +1179,10 @@ void RenderTexture::capture(FrameCaptureService& frameCapture, cocos2d::CCNode* 
     if (!pl || !fbo) return;
 
 #ifdef GEODE_IS_WINDOWS
-    glViewport(0, 0, width, height);
+    const bool ssDownscale = m_dsFbo != 0;
+    const GLuint rgbReadFbo = ssDownscale ? m_dsFbo : fbo;
+
+    glViewport(0, 0, sceneWidth, sceneHeight);
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &old_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
 
@@ -1185,7 +1211,17 @@ void RenderTexture::capture(FrameCaptureService& frameCapture, cocos2d::CCNode* 
 
         if (overlay) overlay->visit();
 
-        if (nv12) runNv12Pass();
+        if (nv12) {
+            runNv12Pass();
+        } else if (ssDownscale) {
+            // GPU bilinear downscale of the SS scene into the output-sized RGB target
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_dsFbo);
+            glBlitFramebuffer(0, 0, static_cast<GLint>(sceneWidth), static_cast<GLint>(sceneHeight),
+                              0, 0, static_cast<GLint>(width), static_cast<GLint>(height),
+                              GL_COLOR_BUFFER_BIT, GL_LINEAR);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        }
         m_dbgVisitSec += std::chrono::duration<double>(std::chrono::steady_clock::now() - visitStart).count();
         ++m_dbgFrames;
     }
@@ -1203,6 +1239,7 @@ void RenderTexture::capture(FrameCaptureService& frameCapture, cocos2d::CCNode* 
             glReadPixels(0, 0, width / 2, height / 2, GL_RG, GL_UNSIGNED_BYTE,
                 reinterpret_cast<void*>(static_cast<size_t>(width) * height));
         } else {
+            if (ssDownscale) glBindFramebuffer(GL_FRAMEBUFFER, rgbReadFbo);
             glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
         }
 
@@ -1224,6 +1261,7 @@ void RenderTexture::capture(FrameCaptureService& frameCapture, cocos2d::CCNode* 
                 glReadPixels(0, 0, width / 2, height / 2, GL_RG, GL_UNSIGNED_BYTE,
                     frame.data() + static_cast<size_t>(width) * height);
             } else {
+                if (ssDownscale) glBindFramebuffer(GL_FRAMEBUFFER, rgbReadFbo);
                 glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, frame.data());
                 size_t rowBytes = static_cast<size_t>(width) * 3;
                 std::vector<uint8_t> tmp(rowBytes);
@@ -1851,6 +1889,13 @@ void Renderer::start() {
 
     renderTex.width = width;
     renderTex.height = height;
+    float ss = m_resolvedParams.has_value() ? m_resolvedParams->superSample : 1.f;
+    unsigned ssW = static_cast<unsigned>(std::lround(static_cast<double>(width)  * ss));
+    unsigned ssH = static_cast<unsigned>(std::lround(static_cast<double>(height) * ss));
+    if (ssW % 2 != 0) ssW++;
+    if (ssH % 2 != 0) ssH++;
+    renderTex.sceneWidth  = std::max(ssW, width);
+    renderTex.sceneHeight = std::max(ssH, height);
     ogRes = cocos2d::CCEGLView::get()->getDesignResolutionSize();
     ogScaleX = cocos2d::CCEGLView::get()->m_fScaleX;
     ogScaleY = cocos2d::CCEGLView::get()->m_fScaleY;
@@ -1871,9 +1916,10 @@ void Renderer::start() {
     audioCapture.reset();
     m_capturedFrameSet.clear();
     m_capturedSounds.clear();
-    // rgb codecs (lossless libx264rgb) must not go through 4:2:0
+    // rgb codecs (lossless libx264rgb) must not go through 4:2:0.
     bool wantNv12 = m_resolvedParams.has_value() && !usingApi
-        && m_resolvedParams->codec.find("rgb") == std::string::npos;
+        && m_resolvedParams->codec.find("rgb") == std::string::npos
+        && !m_resolvedParams->tenBit;
     renderTex.begin(wantNv12, frameCapture);
     // Memory-bounded queue depth: cap the queued frame bytes instead of the frame count,
     // so a 4K render doesn't balloon the pool (10 RGB frames at 4K is ~248 MB). The pool
@@ -1881,7 +1927,7 @@ void Renderer::start() {
     // while at 4K the encoder is the bottleneck so a shallower queue costs no throughput.
     size_t bytesPerFrame = static_cast<size_t>(width) * static_cast<size_t>(height)
         * (renderTex.nv12 ? 3 : 6) / 2;
-    constexpr size_t kFrameQueueBudget = 96ull * 1024 * 1024;  // ~96 MB of queued frames
+    constexpr size_t kFrameQueueBudget = 96ull * 1024 * 1024;
     size_t queueDepth = bytesPerFrame ? kFrameQueueBudget / bytesPerFrame : 8;
     queueDepth = std::clamp<size_t>(queueDepth, 3, 8);
     frameCapture.configure(bytesPerFrame, queueDepth);
@@ -2250,20 +2296,26 @@ void Renderer::runEncodeLoopBody(std::filesystem::path songFile, float songOffse
                 }
 
                 bool nv12Pipe = renderTex.nv12;
-                std::string vfArg;
+                std::string filterChain;
                 std::string colorTags;
                 if (nv12Pipe) {
                     // capture already delivers BT.709 NV12: drop the conversion filter,
                     // keep a user-custom one, and tag the stream BT.709 when Color Fix is on
                     bool userFilter = !rp.videoArgs.empty() && rp.videoArgs != kDefaultVideoArgs;
-                    if (userFilter) vfArg = fmt::format("-vf \"{}\" ", rp.videoArgs);
+                    if (userFilter) filterChain = rp.videoArgs;
                     colorTags = userFilter
                         ? (rp.colorTags.empty() ? "" : rp.colorTags + " ")
                         : (rp.colorFix ? std::string(kFastColorTags) + " " : "");
                 } else {
-                    if (!rp.videoArgs.empty()) vfArg = fmt::format("-vf \"{}\" ", rp.videoArgs);
+                    if (!rp.videoArgs.empty()) filterChain = rp.videoArgs;
                     if (!rp.colorTags.empty()) colorTags = rp.colorTags + " ";
                 }
+                // CAS sharpen finisher: append to whatever -vf graph runs (one filter pass)
+                if (rp.sharpen > 0) {
+                    std::string cas = fmt::format("cas=strength={:.2f}", rp.sharpen / 100.0);
+                    filterChain = filterChain.empty() ? cas : filterChain + "," + cas;
+                }
+                std::string vfArg = filterChain.empty() ? "" : fmt::format("-vf \"{}\" ", filterChain);
                 command = fmt::format(
                     "\"{}\" -y -f rawvideo -pix_fmt {} -s {}x{} -r {} -thread_queue_size 512 -i - -c:v {} {} {} {}{}-an -r {} \"{}\"",
                     toasty::pathToUtf8(ffmpegPath),

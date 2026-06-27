@@ -6156,6 +6156,40 @@ void MenuInterface::drawExpRenderTab() {
         saveRenderConfig(expConfig);
     }
 
+    {
+        bool ssGatedOff = expConfig.width >= 3840 || expConfig.height >= 2160;
+        struct SsOption { const char* label; float factor; };
+        static constexpr SsOption kSsOptions[] = {
+            { "Off",  1.0f }, { "1.5x", 1.5f }, { "2x", 2.0f },
+        };
+        int ssIndex = 0;
+        for (int i = 0; i < 3; i++)
+            if (std::abs(kSsOptions[i].factor - expConfig.superSample) < 0.01f) { ssIndex = i; break; }
+        imguiTextTrTip("Supersampling",
+            "Render at higher resolution then downscale for crisper, anti-aliased output. Slower.");
+        ImGui::SameLine(inputW);
+        ImGui::SetNextItemWidth(-1);
+        ImGui::BeginDisabled(ssGatedOff);
+        const char* ssLabel = ssGatedOff ? "Off" : kSsOptions[ssIndex].label;
+        if (ImGui::BeginCombo("##expSupersample", ssLabel)) {
+            for (int i = 0; i < 3; i++) {
+                bool sel = (ssIndex == i);
+                if (ImGui::Selectable(kSsOptions[i].label, sel)) {
+                    expConfig.superSample = kSsOptions[i].factor;
+                    saveRenderConfig(expConfig);
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        if (ssGatedOff) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
+            ImGui::TextUnformatted("[4K is already heavy]");
+            ImGui::PopStyleColor();
+        }
+    }
+
     ImGui::Dummy(ImVec2(0, 8));
     Widgets::SectionHeader("Encoding", theme);
 
@@ -6355,6 +6389,50 @@ void MenuInterface::drawExpRenderTab() {
         else
             ImGui::TextUnformatted(expConfig.qualityColorspace ? "[accurate - CPU path]" : "[fast]");
         ImGui::PopStyleColor();
+    }
+
+    {
+        bool tenBitFamily = expConfig.codecFamily == RenderCodecFamily::H265
+                         || expConfig.codecFamily == RenderCodecFamily::AV1
+                         || expConfig.codecFamily == RenderCodecFamily::VP9;
+        bool tenBitCapable = tenBitFamily && !isLossless && !apiLimited;
+        imguiTextTrTip("10-bit", "Encode 10-bit color to kill gradient/glow banding. Needs H.265/AV1/VP9 and ffmpeg.exe.");
+        ImGui::SameLine(inputW);
+        ImGui::BeginDisabled(!tenBitCapable);
+        bool tenBit = expConfig.tenBit;
+        if (Widgets::ToggleSwitch("##tenBitToggle", &tenBit, theme, anim)) {
+            expConfig.tenBit = tenBit;
+            saveRenderConfig(expConfig);
+        }
+        ImGui::EndDisabled();
+        if (!tenBitCapable) {
+            ImGui::SameLine(0, 8.0f);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (22.0f - ImGui::GetTextLineHeight()) * 0.5f);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
+            ImGui::TextUnformatted(apiLimited ? "[needs ffmpeg.exe]"
+                                  : isLossless ? "[lossless]"
+                                  : "[needs H.265/AV1/VP9]");
+            ImGui::PopStyleColor();
+        }
+    }
+
+    {
+        bool sharpenCapable = !isLossless && !apiLimited;
+        imguiTextTrTip("Sharpen", "Contrast-adaptive sharpening of the output. Needs ffmpeg.exe.");
+        ImGui::SameLine(inputW);
+        ImGui::SetNextItemWidth(-1);
+        ImGui::BeginDisabled(!sharpenCapable);
+        int sharpen = expConfig.sharpen;
+        if (ImGui::SliderInt("##expSharpen", &sharpen, 0, 100, sharpen == 0 ? "Off" : "%d")) {
+            expConfig.sharpen = std::clamp(sharpen, 0, 100);
+            saveRenderConfig(expConfig);
+        }
+        ImGui::EndDisabled();
+        if (!sharpenCapable) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
+            ImGui::TextUnformatted(apiLimited ? "[needs ffmpeg.exe]" : "[lossless]");
+            ImGui::PopStyleColor();
+        }
     }
 
     {
