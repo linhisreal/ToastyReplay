@@ -2310,7 +2310,10 @@ void Renderer::runEncodeLoopBody(std::filesystem::path songFile, float songOffse
                     if (!rp.videoArgs.empty()) filterChain = rp.videoArgs;
                     if (!rp.colorTags.empty()) colorTags = rp.colorTags + " ";
                 }
-                // CAS sharpen finisher: append to whatever -vf graph runs (one filter pass)
+                // cinematic color grade, then CAS sharpen finisher (one -vf filter pass)
+                if (!rp.gradeFilter.empty())
+                    filterChain = filterChain.empty() ? rp.gradeFilter
+                                                      : filterChain + "," + rp.gradeFilter;
                 if (rp.sharpen > 0) {
                     std::string cas = fmt::format("cas=strength={:.2f}", rp.sharpen / 100.0);
                     filterChain = filterChain.empty() ? cas : filterChain + "," + cas;

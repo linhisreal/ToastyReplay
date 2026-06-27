@@ -6496,6 +6496,20 @@ void MenuInterface::drawExpRenderTab() {
         if (Widgets::ToggleSwitch("##cinematicSmoothCam", &expConfig.cinematicSmoothCam, theme, anim))
             saveRenderConfig(expConfig);
 
+        ImGui::BeginDisabled(apiLimited);
+        if (Widgets::StyledSliderFloat("Contrast", &expConfig.cineContrast, 0.5f, 2.0f, theme))
+            saveRenderConfig(expConfig);
+        if (Widgets::StyledSliderFloat("Saturation", &expConfig.cineSaturation, 0.0f, 2.0f, theme))
+            saveRenderConfig(expConfig);
+        if (Widgets::StyledSliderFloat("Temperature", &expConfig.cineTemperature, -1.0f, 1.0f, theme))
+            saveRenderConfig(expConfig);
+        ImGui::EndDisabled();
+        if (apiLimited) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
+            imguiTextWrappedTr("Color grade needs ffmpeg.exe.");
+            ImGui::PopStyleColor();
+        }
+
         ImGui::EndDisabled();
     }
 

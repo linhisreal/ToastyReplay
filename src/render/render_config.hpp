@@ -41,6 +41,9 @@ struct RenderConfig {
     bool  cinematicHideHud   = true;
     float cinematicLetterbox = 0.f;
     bool  cinematicSmoothCam = true;
+    float cineContrast       = 1.f;   // 1.0 = neutral
+    float cineSaturation     = 1.f;   // 1.0 = neutral
+    float cineTemperature    = 0.f;   // -1..1, warm positive
 
     float superSample       = 1.f;    // 1.0 = off; 1.5 / 2.0 = SSAA factor
     bool  tenBit            = false;
@@ -75,6 +78,7 @@ struct ResolvedEncodeParams {
     bool        tenBit      = false;
     std::string pixFmt;                // resolved -pix_fmt (yuv420p / yuv420p10le / rgb24)
     int         sharpen     = 0;       // 0 = off; 1..100 CAS strength (exe -vf only)
+    std::string gradeFilter;
 };
 
 std::string              probeGpuEncoder(RenderCodecFamily family = RenderCodecFamily::H264,

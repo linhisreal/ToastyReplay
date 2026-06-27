@@ -339,6 +339,20 @@ ResolvedEncodeParams resolve(const RenderConfig& cfg) {
 
     r.sharpen = isLossless ? 0 : std::clamp(cfg.sharpen, 0, 100);
 
+    if (cfg.cinematicEnabled && !isLossless) {
+        std::string parts;
+        if (cfg.cineContrast != 1.f || cfg.cineSaturation != 1.f)
+            parts = fmt::format("eq=contrast={:.3f}:saturation={:.3f}",
+                                std::clamp(cfg.cineContrast, 0.f, 3.f),
+                                std::clamp(cfg.cineSaturation, 0.f, 3.f));
+        if (cfg.cineTemperature != 0.f) {
+            float t = std::clamp(cfg.cineTemperature, -1.f, 1.f) * 0.3f;
+            std::string cb = fmt::format("colorbalance=rm={:.3f}:bm={:.3f}", t, -t);
+            parts = parts.empty() ? cb : parts + "," + cb;
+        }
+        r.gradeFilter = parts;
+    }
+
     return r;
 }
 
@@ -373,6 +387,9 @@ void saveRenderConfig(const RenderConfig& cfg) {
     mod->setSavedValue("exp_render_cinematic_hide_hud", cfg.cinematicHideHud);
     mod->setSavedValue("exp_render_cinematic_letterbox", static_cast<double>(cfg.cinematicLetterbox));
     mod->setSavedValue("exp_render_cinematic_smoothcam", cfg.cinematicSmoothCam);
+    mod->setSavedValue("exp_render_cine_contrast",      static_cast<double>(cfg.cineContrast));
+    mod->setSavedValue("exp_render_cine_saturation",    static_cast<double>(cfg.cineSaturation));
+    mod->setSavedValue("exp_render_cine_temperature",   static_cast<double>(cfg.cineTemperature));
     mod->setSavedValue("exp_render_supersample",        static_cast<double>(cfg.superSample));
     mod->setSavedValue("exp_render_10bit",              cfg.tenBit);
     mod->setSavedValue("exp_render_sharpen",            static_cast<int64_t>(cfg.sharpen));
@@ -438,6 +455,9 @@ RenderConfig loadRenderConfig() {
     cfg.cinematicHideHud   = mod->getSavedValue<bool>("exp_render_cinematic_hide_hud", true);
     cfg.cinematicLetterbox = static_cast<float>(mod->getSavedValue<double>("exp_render_cinematic_letterbox", 0.0));
     cfg.cinematicSmoothCam = mod->getSavedValue<bool>("exp_render_cinematic_smoothcam", true);
+    cfg.cineContrast    = static_cast<float>(mod->getSavedValue<double>("exp_render_cine_contrast", 1.0));
+    cfg.cineSaturation  = static_cast<float>(mod->getSavedValue<double>("exp_render_cine_saturation", 1.0));
+    cfg.cineTemperature = static_cast<float>(mod->getSavedValue<double>("exp_render_cine_temperature", 0.0));
     cfg.superSample = static_cast<float>(
         std::clamp(mod->getSavedValue<double>("exp_render_supersample", 1.0), 1.0, 2.0));
     cfg.tenBit      = mod->getSavedValue<bool>("exp_render_10bit", false);
