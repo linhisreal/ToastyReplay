@@ -6156,6 +6156,40 @@ void MenuInterface::drawExpRenderTab() {
         saveRenderConfig(expConfig);
     }
 
+    {
+        bool ssGatedOff = expConfig.width >= 3840 || expConfig.height >= 2160;
+        struct SsOption { const char* label; float factor; };
+        static constexpr SsOption kSsOptions[] = {
+            { "Off",  1.0f }, { "1.5x", 1.5f }, { "2x", 2.0f },
+        };
+        int ssIndex = 0;
+        for (int i = 0; i < 3; i++)
+            if (std::abs(kSsOptions[i].factor - expConfig.superSample) < 0.01f) { ssIndex = i; break; }
+        imguiTextTrTip("Supersampling",
+            "Render at higher resolution then downscale for crisper, anti-aliased output. Slower.");
+        ImGui::SameLine(inputW);
+        ImGui::SetNextItemWidth(-1);
+        ImGui::BeginDisabled(ssGatedOff);
+        const char* ssLabel = ssGatedOff ? "Off" : kSsOptions[ssIndex].label;
+        if (ImGui::BeginCombo("##expSupersample", ssLabel)) {
+            for (int i = 0; i < 3; i++) {
+                bool sel = (ssIndex == i);
+                if (ImGui::Selectable(kSsOptions[i].label, sel)) {
+                    expConfig.superSample = kSsOptions[i].factor;
+                    saveRenderConfig(expConfig);
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        if (ssGatedOff) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
+            ImGui::TextUnformatted("[4K is already heavy]");
+            ImGui::PopStyleColor();
+        }
+    }
+
     ImGui::Dummy(ImVec2(0, 8));
     Widgets::SectionHeader("Encoding", theme);
 
