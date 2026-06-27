@@ -73,8 +73,10 @@ struct RenderSoundEvent {
 
 class RenderTexture {
 public:
-    unsigned width = 0;
+    unsigned width = 0;       // output (encode) size
     unsigned height = 0;
+    unsigned sceneWidth = 0;  // SS capture size; >= width (== width when supersample off)
+    unsigned sceneHeight = 0;
     int old_fbo = 0;
     int old_rbo = 0;
     unsigned fbo = 0;
@@ -99,6 +101,10 @@ private:
     GLuint  m_prog[2]     = {};
     GLuint  m_planeFbo[2] = {};
     GLuint  m_planeTex[2] = {};
+    // RGB/API supersample downscale target (output-sized), only created when SS is on
+    // and the NV12 path isn't (NV12 downscales for free inside runNv12Pass)
+    GLuint  m_dsFbo = 0;
+    GLuint  m_dsTex = 0;
     // diagnostic: per-phase capture cost, to see where 4K time goes
     double  m_dbgVisitSec = 0.0;
     double  m_dbgMapSec   = 0.0;

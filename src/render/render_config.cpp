@@ -319,6 +319,12 @@ ResolvedEncodeParams resolve(const RenderConfig& cfg) {
             r.x264Preset = fasterPreset(cfg.codecFamily, r.x264Preset);
     }
 
+    r.superSample = std::clamp(cfg.superSample, 1.f, 2.f);
+    if (cfg.width >= 3840 || cfg.height >= 2160
+        || cfg.width  * r.superSample > 8192.f
+        || cfg.height * r.superSample > 8192.f)
+        r.superSample = 1.f;
+
     return r;
 }
 
