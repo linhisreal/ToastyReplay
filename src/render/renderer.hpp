@@ -79,6 +79,9 @@ public:
     int old_rbo = 0;
     unsigned fbo = 0;
     bool nv12 = false;
+    // cinematic letterbox: height in pixels of each black bar (top+bottom), 0 = off.
+    // Applied by scissor-clearing the FBO after the scene is drawn. Set per frame.
+    int letterboxBarPx = 0;
     cocos2d::CCTexture2D* texture = nullptr;
 
     ~RenderTexture();
@@ -148,6 +151,15 @@ public:
     bool includeClickSounds = false;
     bool hideEndscreen = false;
     bool hideLevelComplete = false;
+
+    // cinematic mode (resolved from RenderConfig at start). Letterbox is the target
+    // W:H aspect ratio, 0 = off. Smooth-cam state is seeded on the first captured frame.
+    bool  cinematicEnabled   = false;
+    bool  cinematicHideHud   = false;
+    float cinematicLetterbox = 0.f;
+    bool  cinematicSmoothCam = false;
+    cocos2d::CCPoint m_smoothCamPos = { 0.f, 0.f };
+    bool  m_smoothCamPrimed = false;
     int finishFrame = 0;
     int levelStartFrame = 0;
     int cadenceLogFrames = 0;  // diagnostic: output frames emitted, for cadence logging

@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+// explicit ordinals: persisted via setSavedValue, must stay stable across reorders/additions
 enum class RenderCodecFamily { H264 = 0, AV1 = 1, H265 = 2, VP9 = 3, VP8 = 4, VVC = 5 };
 enum class RenderQualityTier { Fast = 0, Balanced = 1, Quality = 2, Lossless = 3 };
 
@@ -35,6 +36,11 @@ struct RenderConfig {
     bool  qualityColorspace = true;
     bool  colorFix          = true;
     bool  preferSpeed       = false;
+
+    bool  cinematicEnabled   = false;
+    bool  cinematicHideHud   = true;
+    float cinematicLetterbox = 0.f;
+    bool  cinematicSmoothCam = true;
 
     // nullopt = use tier defaults
     std::optional<std::string> codec;

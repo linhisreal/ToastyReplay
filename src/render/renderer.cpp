@@ -1165,6 +1165,24 @@ void RenderTexture::capture(FrameCaptureService& frameCapture, cocos2d::CCNode* 
         glClearColor(0.f, 0.f, 0.f, 1.f);
         glClear(GL_COLOR_BUFFER_BIT);
         pl->visit();
+
+        // cinematic letterbox: black bars over the top/bottom strips. Drawn before the
+        // overlay so the watermark stays visible on top, and before the NV12 conversion
+        // reads the framebuffer back.
+        if (letterboxBarPx > 0) {
+            GLfloat savedClear[4];
+            glGetFloatv(GL_COLOR_CLEAR_VALUE, savedClear);
+            glEnable(GL_SCISSOR_TEST);
+            glClearColor(0.f, 0.f, 0.f, 1.f);
+            glScissor(0, 0, static_cast<GLsizei>(width), letterboxBarPx);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glScissor(0, static_cast<GLint>(height) - letterboxBarPx,
+                      static_cast<GLsizei>(width), letterboxBarPx);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDisable(GL_SCISSOR_TEST);
+            glClearColor(savedClear[0], savedClear[1], savedClear[2], savedClear[3]);
+        }
+
         if (overlay) overlay->visit();
 
         if (nv12) runNv12Pass();
@@ -1296,11 +1314,54 @@ void Renderer::detectGpuVendor() {
 #endif
 }
 
+// exponential ease factor for the cinematic camera: each captured frame moves this
+// fraction of the way toward the real camera, smoothing GD's snappy follow
+static constexpr float kCinematicSmoothAlpha = 0.15f;
+
 void Renderer::captureFrame(bool reuseLastScene) {
     if (!recording) {
         return;
     }
+
+    PlayLayer* pl = PlayLayer::get();
+    bool cine = cinematicEnabled && pl && !reuseLastScene;
+
+    CCNode* uiLayer = (cine && cinematicHideHud && pl->m_uiLayer)
+        ? static_cast<CCNode*>(pl->m_uiLayer) : nullptr;
+    bool uiWasVisible = false;
+    if (uiLayer) {
+        uiWasVisible = uiLayer->isVisible();
+        uiLayer->setVisible(false);
+    }
+
+    CCNode* objLayer = (cine && cinematicSmoothCam && pl->m_objectLayer)
+        ? static_cast<CCNode*>(pl->m_objectLayer) : nullptr;
+    CCPoint realCamPos;
+    if (objLayer) {
+        realCamPos = objLayer->getPosition();
+        if (!m_smoothCamPrimed) {
+            m_smoothCamPos = realCamPos;
+            m_smoothCamPrimed = true;
+        } else {
+            m_smoothCamPos = m_smoothCamPos + (realCamPos - m_smoothCamPos) * kCinematicSmoothAlpha;
+        }
+        objLayer->setPosition(m_smoothCamPos);
+    }
+
+    renderTex.letterboxBarPx = 0;
+    if (cinematicEnabled && cinematicLetterbox > 0.f && height > 0) {
+        float frameAspect = static_cast<float>(width) / static_cast<float>(height);
+        if (cinematicLetterbox > frameAspect) {
+            int visibleH = static_cast<int>(static_cast<float>(width) / cinematicLetterbox + 0.5f);
+            int bar = (static_cast<int>(height) - visibleH) / 2;
+            renderTex.letterboxBarPx = std::max(0, bar & ~1);  // even rows for NV12 chroma
+        }
+    }
+
     renderTex.capture(frameCapture, watermarkLabel, reuseLastScene);
+
+    if (objLayer) objLayer->setPosition(realCamPos);
+    if (uiLayer) uiLayer->setVisible(uiWasVisible);
 }
 
 void RenderTexture::flushPbo(FrameCaptureService& frameCapture) {
@@ -1466,7 +1527,7 @@ void Renderer::startFromPending() {
 }
 
 #ifdef GEODE_IS_WINDOWS
-// builds the rate-control / quality flags for a resolved encode. NVENC uses -cq, 
+// builds the rate-control / quality flags for a resolved encode. NVENC uses -cq,
 // AMF uses CQP (-qp_i/p/b; AMF has no -cq and -b:v 0 doesn't mean "pure CQ" to it),
 // QSV uses -global_quality. Tuff fix.
 static std::string buildQualitySection(const ResolvedEncodeParams& rp) {
@@ -1559,6 +1620,12 @@ void Renderer::start(const RenderConfig& config) {
     audioMode         = config.includeAudio ? AUDIO_SONG : AUDIO_OFF;
     hideEndscreen     = config.hideEndscreen;
     hideLevelComplete = config.hideLevelComplete;
+
+    cinematicEnabled   = config.cinematicEnabled;
+    cinematicHideHud   = config.cinematicEnabled && config.cinematicHideHud;
+    cinematicLetterbox = config.cinematicEnabled ? config.cinematicLetterbox : 0.f;
+    cinematicSmoothCam = config.cinematicEnabled && config.cinematicSmoothCam;
+    m_smoothCamPrimed  = false;
 
     // AV1, VP8/VP9, and H.266/VVC rely on encoders (libsvtav1/libvpx/libvvenc, vp9_qsv)
     // that the bundled FFmpeg API build doesn't carry, so they require a real ffmpeg.exe.
@@ -1670,6 +1737,12 @@ void Renderer::start() {
     std::string extension;
 
     if (!m_resolvedParams.has_value()) {
+        // classic render tab has no cinematic options; make sure a prior experimental
+        // cinematic render doesn't leak its settings into this one
+        cinematicEnabled = cinematicHideHud = cinematicSmoothCam = false;
+        cinematicLetterbox = 0.f;
+        m_smoothCamPrimed = false;
+
         fps    = static_cast<unsigned>(mod->getSavedValue<int64_t>("render_fps", 60));
         codec  = mod->getSavedValue<std::string>("render_codec", "");
         if (codec.empty()) codec = "libx264";
@@ -2023,8 +2096,6 @@ void Renderer::runEncodeLoopBody(std::filesystem::path songFile, float songOffse
             }
         } encodeActiveGuard{ this };
 
-        // reset per-render crash state up front: an early failure (e.g. encoder init)
-        // can reach onEncodeCrash before the watchdog, which also resets these
         m_crashHandled.store(false, std::memory_order_release);
         m_encodeHang.store(false, std::memory_order_release);
         m_inflightFiles.clear();

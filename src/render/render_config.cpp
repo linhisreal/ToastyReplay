@@ -349,6 +349,10 @@ void saveRenderConfig(const RenderConfig& cfg) {
     mod->setSavedValue("exp_render_adv_audio_codec",    cfg.audioCodec.value_or(""));
     mod->setSavedValue("exp_render_adv_ext",            cfg.ext.value_or(""));
     mod->setSavedValue("exp_render_codec_family",       static_cast<int64_t>(cfg.codecFamily));
+    mod->setSavedValue("exp_render_cinematic",          cfg.cinematicEnabled);
+    mod->setSavedValue("exp_render_cinematic_hide_hud", cfg.cinematicHideHud);
+    mod->setSavedValue("exp_render_cinematic_letterbox", static_cast<double>(cfg.cinematicLetterbox));
+    mod->setSavedValue("exp_render_cinematic_smoothcam", cfg.cinematicSmoothCam);
 }
 
 RenderConfig loadRenderConfig() {
@@ -406,6 +410,11 @@ RenderConfig loadRenderConfig() {
 
     auto advExt = mod->getSavedValue<std::string>("exp_render_adv_ext", "");
     if (!advExt.empty()) cfg.ext = advExt;
+
+    cfg.cinematicEnabled   = mod->getSavedValue<bool>("exp_render_cinematic", false);
+    cfg.cinematicHideHud   = mod->getSavedValue<bool>("exp_render_cinematic_hide_hud", true);
+    cfg.cinematicLetterbox = static_cast<float>(mod->getSavedValue<double>("exp_render_cinematic_letterbox", 0.0));
+    cfg.cinematicSmoothCam = mod->getSavedValue<bool>("exp_render_cinematic_smoothcam", true);
 
     return cfg;
 }

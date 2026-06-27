@@ -6370,6 +6370,57 @@ void MenuInterface::drawExpRenderTab() {
         }
     }
 
+    {
+        Widgets::SectionHeader("Cinematic", theme);
+
+        imguiTextTr("Cinematic Mode");
+        ImGui::SameLine(inputW);
+        if (Widgets::ToggleSwitch("##cinematicToggle", &expConfig.cinematicEnabled, theme, anim))
+            saveRenderConfig(expConfig);
+
+        ImGui::BeginDisabled(!expConfig.cinematicEnabled);
+
+        imguiTextTr("Hide Gameplay HUD");
+        ImGui::SameLine(inputW);
+        if (Widgets::ToggleSwitch("##cinematicHideHud", &expConfig.cinematicHideHud, theme, anim))
+            saveRenderConfig(expConfig);
+
+        struct LetterboxOpt { const char* label; float ratio; };
+        static constexpr LetterboxOpt kLetterbox[] = {
+            { "None",   0.f   },
+            { "2.39:1", 2.39f },
+            { "2.35:1", 2.35f },
+            { "1.85:1", 1.85f },
+        };
+        constexpr int kLetterboxCount = 4;
+        int lbIdx = 0;
+        for (int i = 0; i < kLetterboxCount; ++i) {
+            float d = expConfig.cinematicLetterbox - kLetterbox[i].ratio;
+            if (d < 0.01f && d > -0.01f) { lbIdx = i; break; }
+        }
+        imguiTextTr("Letterbox");
+        ImGui::SameLine(inputW);
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo("##cinematicLetterbox", kLetterbox[lbIdx].label)) {
+            for (int i = 0; i < kLetterboxCount; ++i) {
+                bool sel = (lbIdx == i);
+                if (ImGui::Selectable(kLetterbox[i].label, sel)) {
+                    expConfig.cinematicLetterbox = kLetterbox[i].ratio;
+                    saveRenderConfig(expConfig);
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+
+        imguiTextTr("Smooth Camera");
+        ImGui::SameLine(inputW);
+        if (Widgets::ToggleSwitch("##cinematicSmoothCam", &expConfig.cinematicSmoothCam, theme, anim))
+            saveRenderConfig(expConfig);
+
+        ImGui::EndDisabled();
+    }
+
     drawRenderAudioSection();
     drawRenderDisplaySection();
 
