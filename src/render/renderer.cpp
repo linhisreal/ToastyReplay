@@ -565,8 +565,10 @@ static std::vector<float> decodeSongToRaw(std::filesystem::path const& filePath,
     FMOD::Sound* sound = nullptr;
     auto filePathUtf8 = toasty::pathToUtf8(filePath);
 
-    if (system->createSound(filePathUtf8.c_str(), FMOD_CREATESAMPLE, nullptr, &sound) != FMOD_OK || !sound)
+    if (auto err = system->createSound(filePathUtf8.c_str(), FMOD_CREATESAMPLE, nullptr, &sound); err != FMOD_OK || !sound) {
+        log::error("decodeSongToRaw: createSound failed for '{}' (FMOD error {})", filePathUtf8, static_cast<int>(err));
         return result;
+    }
 
     FMOD_SOUND_FORMAT format;
     int channels, bits;
@@ -575,7 +577,11 @@ static std::vector<float> decodeSongToRaw(std::filesystem::path const& filePath,
     float freq;
     sound->getDefaults(&freq, nullptr);
     int sampleRate = static_cast<int>(freq);
-    if (sampleRate <= 0 || channels <= 0) { sound->release(); return result; }
+    if (sampleRate <= 0 || channels <= 0) {
+        log::error("decodeSongToRaw: invalid format for '{}' (sampleRate={}, channels={})", filePathUtf8, sampleRate, channels);
+        sound->release();
+        return result;
+    }
 
     unsigned int pcmSamples, totalBytes;
     sound->getLength(&pcmSamples, FMOD_TIMEUNIT_PCM);
@@ -583,7 +589,8 @@ static std::vector<float> decodeSongToRaw(std::filesystem::path const& filePath,
 
     void* ptr1 = nullptr; void* ptr2 = nullptr;
     unsigned int len1 = 0, len2 = 0;
-    if (sound->lock(0, totalBytes, &ptr1, &ptr2, &len1, &len2) != FMOD_OK || !ptr1) {
+    if (auto err = sound->lock(0, totalBytes, &ptr1, &ptr2, &len1, &len2); err != FMOD_OK || !ptr1) {
+        log::error("decodeSongToRaw: lock failed for '{}' (FMOD error {})", filePathUtf8, static_cast<int>(err));
         sound->release();
         return result;
     }
@@ -607,6 +614,7 @@ static std::vector<float> decodeSongToRaw(std::filesystem::path const& filePath,
         auto* s = static_cast<const int32_t*>(ptr1);
         for (size_t i = 0; i < count; i++) result[i] = s[start + i] / 2147483648.f;
     } else {
+        log::error("decodeSongToRaw: unsupported sample format {} for '{}'", static_cast<int>(format), filePathUtf8);
         result.clear();
     }
 
@@ -2719,14 +2727,19 @@ void Renderer::runEncodeLoopBody(std::filesystem::path songFile, float songOffse
                     }
                 }
             } else {
-                if (includeClickSounds)
-                    log::warn("API audio mux: click sounds were enabled but no audio was produced to mix");
-                auto fileRes = ffmpeg::events::AudioMixer::mixVideoAudio(path, songFile, tempPath);
-                if (fileRes.isOk()) {
-                    audioMuxed = apiMuxed = true;
-                    //log::info("Audio mux succeeded via API song file");
+                bool songNeedsAdjustment = nonNegativeSongOffset > 0.0f || musicVolume != 1.0f
+                    || fadeIn || fadeOut || includeClickSounds || persistenceRender;
+                if (songNeedsAdjustment) {
+                    log::error("Raw song decode failed and offset/volume/fade adjustments are required; "
+                        "refusing to mux the unadjusted song file for '{}'", toasty::pathToUtf8(songFile));
                 } else {
-                    log::error("Audio mux via API song file failed: {}", fileRes.unwrapErr());
+                    auto fileRes = ffmpeg::events::AudioMixer::mixVideoAudio(path, songFile, tempPath);
+                    if (fileRes.isOk()) {
+                        audioMuxed = apiMuxed = true;
+                        //log::info("Audio mux succeeded via API song file");
+                    } else {
+                        log::error("Audio mux via API song file failed: {}", fileRes.unwrapErr());
+                    }
                 }
             }
         }

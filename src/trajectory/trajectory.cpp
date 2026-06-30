@@ -854,8 +854,12 @@ void TrajectoryPredictionService::detach() {
     m_context.dirty = true;
 
     if (m_drawNode) {
-        m_drawNode->clear();
-        m_drawNode->setVisible(false);
+        // Don't keep this GPU-backed node alive across level attempts: ensureDrawNode()
+        // only ever retains it once, so without a matching release here it (and its VBO)
+        // survives indefinitely and gets reparented onto every new PlayLayer forever.
+        m_drawNode->removeFromParent();
+        m_drawNode->release();
+        m_drawNode = nullptr;
     }
 }
 
