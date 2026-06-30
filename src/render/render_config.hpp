@@ -15,6 +15,7 @@ void      setDetectedGpuVendor(GpuVendor vendor);
 GpuVendor detectedGpuVendor();
 
 inline constexpr const char* kDefaultVideoArgs = "colorspace=all=bt709:iall=bt470bg:fast=1";
+inline constexpr const char* kDefaultVideoArgs10Bit = "colorspace=all=bt709:iall=bt470bg";
 inline constexpr const char* kFastColorTags = "-colorspace bt709 -color_primaries bt709 -color_trc bt709";
 struct RenderConfig {
     RenderQualityTier tier      = RenderQualityTier::Balanced;

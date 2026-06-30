@@ -3295,6 +3295,35 @@ static std::filesystem::path resolveProbeFfmpegPath() {
     return {};
 }
 
+struct TierFinish { int sharpen; float superSample; };
+static TierFinish tierFinish(RenderQualityTier t) {
+    switch (t) {
+        case RenderQualityTier::Fast:     return { 0,  1.0f };
+        case RenderQualityTier::Balanced: return { 20, 1.0f };
+        case RenderQualityTier::Quality:  return { 40, 1.5f };
+        case RenderQualityTier::Lossless: return { 0,  1.0f };
+    }
+    return { 0, 1.0f };
+}
+
+// "Custom" is derived, never stored: true whenever any field a tier doesn't
+// itself set (sharpen/SSAA finishing, or any Advanced override) has drifted
+// from that tier's defined profile.
+static bool isPresetCustom(const RenderConfig& cfg) {
+    TierFinish tf = tierFinish(cfg.tier);
+    if (cfg.sharpen != tf.sharpen) return true;
+    if (std::abs(cfg.superSample - tf.superSample) > 0.01f) return true;
+    if (cfg.codec.has_value() || cfg.crf.has_value() || cfg.maxBitrate.has_value()
+        || cfg.ext.has_value() || cfg.extraArgs.has_value()
+        || cfg.audioArgs.has_value() || cfg.audioCodec.has_value())
+        return true;
+    if (cfg.videoArgs.has_value()
+        && *cfg.videoArgs != kDefaultVideoArgs
+        && *cfg.videoArgs != kDefaultVideoArgs10Bit)
+        return true;
+    return false;
+}
+
 struct KnownVideoEncoder {
     const char*       name;
     RenderCodecFamily family;
@@ -6197,24 +6226,38 @@ void MenuInterface::drawExpRenderTab() {
     imguiTextTrTip("Quality", "Encoder quality tier. Higher tiers look better but render slower.");
     ImGui::SameLine(inputW);
     ImGui::SetNextItemWidth(-1);
-    if (ImGui::BeginCombo("##expQuality", kTierLabels[tierIdx])) {
+    bool presetIsCustom = isPresetCustom(expConfig);
+    const char* qualityPreview = presetIsCustom ? "Custom" : kTierLabels[tierIdx];
+    if (ImGui::BeginCombo("##expQuality", qualityPreview)) {
         for (int i = 0; i < 4; i++) {
-            bool sel = (tierIdx == i);
+            bool sel = !presetIsCustom && (tierIdx == i);
             if (ImGui::Selectable(kTierLabels[i], sel)) {
                 expConfig.tier = static_cast<RenderQualityTier>(i);
                 if (expConfig.tier == RenderQualityTier::Lossless)
                     expConfig.useGpu = false;
                 else if (expConfig.tier == RenderQualityTier::Fast || expConfig.tier == RenderQualityTier::Balanced)
                     expConfig.useGpu = !expConfig.gpuEncoder.empty();
-                expConfig.codec     = std::nullopt;
-                expConfig.crf       = std::nullopt;
-                expConfig.extraArgs = std::nullopt;
+                expConfig.codec      = std::nullopt;
+                expConfig.crf        = std::nullopt;
+                expConfig.maxBitrate = std::nullopt;
+                expConfig.extraArgs  = std::nullopt;
+                expConfig.videoArgs  = std::nullopt;
+                expConfig.audioArgs  = std::nullopt;
+                expConfig.audioCodec = std::nullopt;
                 expCodecIsAdvancedOverride = false;
+
+                TierFinish tf = tierFinish(expConfig.tier);
+                expConfig.sharpen     = tf.sharpen;
+                expConfig.superSample = tf.superSample;
                 {
                     auto rp = resolve(expConfig);
-                    snprintf(expAdvCodecBuf,     sizeof(expAdvCodecBuf),     "%s", rp.codec.c_str());
-                    snprintf(expAdvCrfBuf,       sizeof(expAdvCrfBuf),       "%d", rp.crf);
-                    snprintf(expAdvExtraArgsBuf, sizeof(expAdvExtraArgsBuf), "%s", rp.extraArgs.c_str());
+                    snprintf(expAdvCodecBuf,      sizeof(expAdvCodecBuf),      "%s", rp.codec.c_str());
+                    snprintf(expAdvCrfBuf,        sizeof(expAdvCrfBuf),        "%d", rp.crf);
+                    snprintf(expAdvMaxBitrateBuf, sizeof(expAdvMaxBitrateBuf), "");
+                    snprintf(expAdvExtraArgsBuf,  sizeof(expAdvExtraArgsBuf),  "%s", rp.extraArgs.c_str());
+                    snprintf(expAdvVideoArgsBuf,  sizeof(expAdvVideoArgsBuf),  "%s", rp.videoArgs.c_str());
+                    snprintf(expAdvAudioArgsBuf,  sizeof(expAdvAudioArgsBuf),  "");
+                    snprintf(expAdvAudioCodecBuf, sizeof(expAdvAudioCodecBuf), "%s", rp.audioCodec.c_str());
                 }
                 saveRenderConfig(expConfig);
             }
@@ -6391,49 +6434,6 @@ void MenuInterface::drawExpRenderTab() {
         ImGui::PopStyleColor();
     }
 
-    {
-        bool tenBitFamily = expConfig.codecFamily == RenderCodecFamily::H265
-                         || expConfig.codecFamily == RenderCodecFamily::AV1
-                         || expConfig.codecFamily == RenderCodecFamily::VP9;
-        bool tenBitCapable = tenBitFamily && !isLossless && !apiLimited;
-        imguiTextTrTip("10-bit", "Encode 10-bit color to kill gradient/glow banding. Needs H.265/AV1/VP9 and ffmpeg.exe.");
-        ImGui::SameLine(inputW);
-        ImGui::BeginDisabled(!tenBitCapable);
-        bool tenBit = expConfig.tenBit;
-        if (Widgets::ToggleSwitch("##tenBitToggle", &tenBit, theme, anim)) {
-            expConfig.tenBit = tenBit;
-            saveRenderConfig(expConfig);
-        }
-        ImGui::EndDisabled();
-        if (!tenBitCapable) {
-            ImGui::SameLine(0, 8.0f);
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (22.0f - ImGui::GetTextLineHeight()) * 0.5f);
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
-            ImGui::TextUnformatted(apiLimited ? "[needs ffmpeg.exe]"
-                                  : isLossless ? "[lossless]"
-                                  : "[needs H.265/AV1/VP9]");
-            ImGui::PopStyleColor();
-        }
-    }
-
-    {
-        bool sharpenCapable = !isLossless && !apiLimited;
-        imguiTextTrTip("Sharpen", "Contrast-adaptive sharpening of the output. Needs ffmpeg.exe.");
-        ImGui::SameLine(inputW);
-        ImGui::SetNextItemWidth(-1);
-        ImGui::BeginDisabled(!sharpenCapable);
-        int sharpen = expConfig.sharpen;
-        if (ImGui::SliderInt("##expSharpen", &sharpen, 0, 100, sharpen == 0 ? "Off" : "%d")) {
-            expConfig.sharpen = std::clamp(sharpen, 0, 100);
-            saveRenderConfig(expConfig);
-        }
-        ImGui::EndDisabled();
-        if (!sharpenCapable) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
-            ImGui::TextUnformatted(apiLimited ? "[needs ffmpeg.exe]" : "[lossless]");
-            ImGui::PopStyleColor();
-        }
-    }
 
     {
         static int encodeTimeout = -1;
@@ -6449,12 +6449,23 @@ void MenuInterface::drawExpRenderTab() {
     }
 
     {
+        auto refreshAdvancedFields = [&]() {
+            auto rp = resolve(expConfig);
+            if (!expCodecIsAdvancedOverride)
+                snprintf(expAdvCodecBuf, sizeof(expAdvCodecBuf), "%s", rp.codec.c_str());
+            snprintf(expAdvCrfBuf,       sizeof(expAdvCrfBuf),       "%d", rp.crf);
+            snprintf(expAdvExtraArgsBuf, sizeof(expAdvExtraArgsBuf), "%s", rp.extraArgs.c_str());
+            snprintf(expAdvVideoArgsBuf, sizeof(expAdvVideoArgsBuf), "%s", rp.videoArgs.c_str());
+        };
+
         Widgets::SectionHeader("Cinematic", theme);
 
         imguiTextTr("Cinematic Mode");
         ImGui::SameLine(inputW);
-        if (Widgets::ToggleSwitch("##cinematicToggle", &expConfig.cinematicEnabled, theme, anim))
+        if (Widgets::ToggleSwitch("##cinematicToggle", &expConfig.cinematicEnabled, theme, anim)) {
             saveRenderConfig(expConfig);
+            refreshAdvancedFields();
+        }
 
         ImGui::BeginDisabled(!expConfig.cinematicEnabled);
 
@@ -6507,6 +6518,47 @@ void MenuInterface::drawExpRenderTab() {
         if (apiLimited) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
             imguiTextWrappedTr("Color grade needs ffmpeg.exe.");
+            ImGui::PopStyleColor();
+        }
+
+        bool tenBitFamily = expConfig.codecFamily == RenderCodecFamily::H265
+                         || expConfig.codecFamily == RenderCodecFamily::AV1
+                         || expConfig.codecFamily == RenderCodecFamily::VP9;
+        bool tenBitCapable = tenBitFamily && !isLossless && !apiLimited;
+        imguiTextTrTip("10-bit", "Encode 10-bit color to kill gradient/glow banding. Needs H.265/AV1/VP9 and ffmpeg.exe.");
+        ImGui::SameLine(inputW);
+        ImGui::BeginDisabled(!tenBitCapable);
+        bool tenBit = expConfig.tenBit;
+        if (Widgets::ToggleSwitch("##tenBitToggle", &tenBit, theme, anim)) {
+            expConfig.tenBit = tenBit;
+            saveRenderConfig(expConfig);
+            refreshAdvancedFields();
+        }
+        ImGui::EndDisabled();
+        if (!tenBitCapable) {
+            ImGui::SameLine(0, 8.0f);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (22.0f - ImGui::GetTextLineHeight()) * 0.5f);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
+            ImGui::TextUnformatted(apiLimited ? "[needs ffmpeg.exe]"
+                                  : isLossless ? "[lossless]"
+                                  : "[needs H.265/AV1/VP9]");
+            ImGui::PopStyleColor();
+        }
+
+        bool sharpenCapable = !isLossless && !apiLimited;
+        imguiTextTrTip("Sharpen", "Contrast-adaptive sharpening of the output. Needs ffmpeg.exe.");
+        ImGui::SameLine(inputW);
+        ImGui::SetNextItemWidth(-1);
+        ImGui::BeginDisabled(!sharpenCapable);
+        int sharpen = expConfig.sharpen;
+        if (ImGui::SliderInt("##expSharpen", &sharpen, 0, 100, sharpen == 0 ? "Off" : "%d")) {
+            expConfig.sharpen = std::clamp(sharpen, 0, 100);
+            saveRenderConfig(expConfig);
+        }
+        ImGui::EndDisabled();
+        if (!sharpenCapable) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
+            ImGui::TextUnformatted(apiLimited ? "[needs ffmpeg.exe]" : "[lossless]");
             ImGui::PopStyleColor();
         }
 

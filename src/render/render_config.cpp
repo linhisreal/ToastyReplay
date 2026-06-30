@@ -179,6 +179,44 @@ static std::string fasterPreset(RenderCodecFamily family, const std::string& pre
     return preset;
 }
 
+static std::string slowerPreset(RenderCodecFamily family, const std::string& preset) {
+    if (family == RenderCodecFamily::AV1) {
+        int p = 0;
+        auto res = std::from_chars(preset.data(), preset.data() + preset.size(), p);
+        if (res.ec != std::errc{}) return preset;
+        return std::to_string(std::max(p - 2, 2));
+    }
+    if (family == RenderCodecFamily::VP8 || family == RenderCodecFamily::VP9) {
+        int p = 0;
+        auto res = std::from_chars(preset.data(), preset.data() + preset.size(), p);
+        if (res.ec != std::errc{}) return preset;
+        return std::to_string(std::max(p - 1, 0));
+    }
+    if (family == RenderCodecFamily::VVC) {
+        static constexpr const char* ladder[] = { "faster", "fast", "medium", "slow", "slower" };
+        for (size_t i = 0; i < std::size(ladder); ++i)
+            if (preset == ladder[i])
+                return ladder[std::min(i + 1, std::size(ladder) - 1)];
+        return preset;
+    }
+    static constexpr const char* ladder[] = {
+        "ultrafast", "superfast", "veryfast", "faster", "fast",
+        "medium", "slow", "slower", "veryslow",
+    };
+    for (size_t i = 0; i < std::size(ladder); ++i)
+        if (preset == ladder[i])
+            return ladder[std::min(i + 1, std::size(ladder) - 1)];
+    return preset;
+}
+
+static std::string slowerNvencPreset(const std::string& preset) {
+    if (preset.size() == 2 && preset[0] == 'p' && preset[1] >= '1' && preset[1] <= '7') {
+        int p = preset[1] - '0';
+        return std::string("p") + static_cast<char>('0' + std::min(p + 2, 7));
+    }
+    return preset;
+}
+
 // 10-bit (yuv420p10le) is supported by the H.265 / AV1 / VP9 families across every
 // vendor (codec names are <family>_<vendor>, plus the CPU encoders libx265/libsvtav1/
 // libvpx-vp9). H.264 in standard ffmpeg builds is 8-bit only.
@@ -263,12 +301,22 @@ ResolvedEncodeParams resolve(const RenderConfig& cfg) {
 
     bool isLossless = cfg.tier == RenderQualityTier::Lossless;
     bool useGpu     = cfg.useGpu && !cfg.gpuEncoder.empty() && !isLossless;
+    bool cinemaTune     = cfg.cinematicEnabled && !isLossless;
+    bool effPreferSpeed = cfg.preferSpeed && !cinemaTune;
 
     ResolvedEncodeParams r;
     r.codec      = cfg.codec.value_or(useGpu ? cfg.gpuEncoder : td.cpuCodec);
-    r.tuning     = buildEncoderTuning(r.codec, cfg.tier, cfg.preferSpeed && !isLossless);
+    r.tuning     = buildEncoderTuning(r.codec, cfg.tier, effPreferSpeed);
     r.crf        = cfg.crf.value_or(td.crf);
-    r.tenBit     = cfg.tenBit && !isLossless && supportsTenBit(r.codec);
+    if (cinemaTune && !cfg.crf.has_value()) {
+        bool wideScale = cfg.codecFamily == RenderCodecFamily::AV1
+                      || cfg.codecFamily == RenderCodecFamily::VP9
+                      || cfg.codecFamily == RenderCodecFamily::VP8
+                      || cfg.codecFamily == RenderCodecFamily::VVC;
+        r.crf = std::max(r.crf - (wideScale ? 6 : 4), wideScale ? 15 : 14);
+    }
+
+    r.tenBit     = cfg.tenBit && cfg.cinematicEnabled && !isLossless && supportsTenBit(r.codec);
     r.pixFmt     = isLossless ? "rgb24" : (r.tenBit ? "yuv420p10le" : "yuv420p");
     r.extraArgs  = cfg.extraArgs.value_or("-pix_fmt " + r.pixFmt);
 
@@ -278,10 +326,14 @@ ResolvedEncodeParams resolve(const RenderConfig& cfg) {
     // that, qualityColorspace=accurate adds the full ffmpeg colorspace conversion filter
     // for the CPU/RGB path (the NV12 path drops it); fast leaves tagging-only. Lossless
     // never touches color
+    // both default colorspace strings (8-bit fast / 10-bit full) count as "auto" so a
+    // refreshed advanced field doesn't get mistaken for a hand-edited override
     bool userFilter = cfg.videoArgs.has_value()
         && !cfg.videoArgs->empty()
-        && *cfg.videoArgs != kDefaultVideoArgs;
-    bool needsRealRemap = cfg.qualityColorspace || cfg.height < 720;
+        && *cfg.videoArgs != kDefaultVideoArgs
+        && *cfg.videoArgs != kDefaultVideoArgs10Bit;
+    bool needsRealRemap = cfg.qualityColorspace || cfg.height < 720 || r.tenBit;
+    const char* autoVf = r.tenBit ? kDefaultVideoArgs10Bit : kDefaultVideoArgs;
     r.colorFix = cfg.colorFix;
     if (isLossless) {
         r.videoArgs = cfg.videoArgs.value_or("");
@@ -290,7 +342,7 @@ ResolvedEncodeParams resolve(const RenderConfig& cfg) {
         r.videoArgs = *cfg.videoArgs;
         r.colorTags = "";
     } else {
-        r.videoArgs = needsRealRemap ? kDefaultVideoArgs : "";
+        r.videoArgs = needsRealRemap ? autoVf : "";
         r.colorTags = (!needsRealRemap && cfg.colorFix) ? kFastColorTags : "";
     }
 
@@ -323,11 +375,14 @@ ResolvedEncodeParams resolve(const RenderConfig& cfg) {
     r.apiBitrate = td.apiBitrate;
 
     // NVENC uses -preset pN; CPU x264/svtav1 uses -preset name; AMF/QSV have no standard flag
-    if (rIsNvenc)
+    if (rIsNvenc) {
         r.x264Preset = td.nvencPreset;
-    else if (!rIsGpu) {
+        if (cinemaTune) r.x264Preset = slowerNvencPreset(r.x264Preset);
+    } else if (!rIsGpu) {
         r.x264Preset = td.cpuPreset;
-        if (cfg.preferSpeed && !isLossless)
+        if (cinemaTune)
+            r.x264Preset = slowerPreset(cfg.codecFamily, r.x264Preset);
+        else if (effPreferSpeed)
             r.x264Preset = fasterPreset(cfg.codecFamily, r.x264Preset);
     }
 
@@ -337,7 +392,7 @@ ResolvedEncodeParams resolve(const RenderConfig& cfg) {
         || cfg.height * r.superSample > 8192.f)
         r.superSample = 1.f;
 
-    r.sharpen = isLossless ? 0 : std::clamp(cfg.sharpen, 0, 100);
+    r.sharpen = (isLossless || !cfg.cinematicEnabled) ? 0 : std::clamp(cfg.sharpen, 0, 100);
 
     if (cfg.cinematicEnabled && !isLossless) {
         std::string parts;
