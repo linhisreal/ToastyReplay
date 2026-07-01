@@ -95,7 +95,7 @@ public:
     void flushPbo(FrameCaptureService& frameCapture);
 
 private:
-    static constexpr int kPboRingDepth = 3;
+    static constexpr int kPboRingDepth = 6;
     GLuint  m_pbos[kPboRingDepth] = {};
     int     m_pboCount      = kPboRingDepth;
     int     m_pboFrameCount = 0;
@@ -161,7 +161,6 @@ public:
     // cinematic mode (resolved from RenderConfig at start). Letterbox is the target
     // W:H aspect ratio, 0 = off. Smooth-cam state is seeded on the first captured frame.
     bool  cinematicEnabled   = false;
-    bool  cinematicHideHud   = false;
     float cinematicLetterbox = 0.f;
     bool  cinematicSmoothCam = false;
     cocos2d::CCPoint m_smoothCamPos = { 0.f, 0.f };

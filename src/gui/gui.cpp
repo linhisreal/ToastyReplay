@@ -3308,31 +3308,26 @@ static std::filesystem::path resolveProbeFfmpegPath() {
     return {};
 }
 
-struct TierFinish { int sharpen; float superSample; };
+struct TierFinish { int sharpen; };
 static TierFinish tierFinish(RenderQualityTier t) {
     switch (t) {
-        case RenderQualityTier::Fast:     return { 0,  1.0f };
-        case RenderQualityTier::Balanced: return { 20, 1.0f };
-        case RenderQualityTier::Quality:  return { 40, 1.5f };
-        case RenderQualityTier::Lossless: return { 0,  1.0f };
+        case RenderQualityTier::Fast:     return { 0  };
+        case RenderQualityTier::Balanced: return { 20 };
+        case RenderQualityTier::Quality:  return { 40 };
+        case RenderQualityTier::Lossless: return { 0  };
     }
-    return { 0, 1.0f };
+    return { 0 };
 }
 
-// "Custom" is derived, never stored: true whenever any field a tier doesn't
-// itself set (sharpen/SSAA finishing, or any Advanced override) has drifted
-// from that tier's defined profile.
 static bool isPresetCustom(const RenderConfig& cfg) {
     TierFinish tf = tierFinish(cfg.tier);
     if (cfg.sharpen != tf.sharpen) return true;
-    if (std::abs(cfg.superSample - tf.superSample) > 0.01f) return true;
     if (cfg.codec.has_value() || cfg.crf.has_value() || cfg.maxBitrate.has_value()
-        || cfg.ext.has_value() || cfg.extraArgs.has_value()
         || cfg.audioArgs.has_value() || cfg.audioCodec.has_value())
         return true;
-    if (cfg.videoArgs.has_value()
-        && *cfg.videoArgs != kDefaultVideoArgs
-        && *cfg.videoArgs != kDefaultVideoArgs10Bit)
+    if (cfg.extraArgs.has_value() && !isAutoAdvancedExtraArgs(*cfg.extraArgs))
+        return true;
+    if (cfg.videoArgs.has_value() && !isAutoAdvancedVideoArgs(*cfg.videoArgs))
         return true;
     return false;
 }
@@ -3458,15 +3453,28 @@ void MenuInterface::drawRenderPresetsSection() {
             if (isExp) {
                 if (auto v = toasty::parseInteger<unsigned>(expRenderFpsBuf))
                     expConfig.fps = *v;
-                expConfig.codec      = expAdvCodecBuf[0]      ? std::optional<std::string>(expAdvCodecBuf)      : std::nullopt;
+                RenderConfig autoProbe = expConfig;
+                autoProbe.codec = std::nullopt; autoProbe.crf = std::nullopt;
+                autoProbe.extraArgs = std::nullopt; autoProbe.videoArgs = std::nullopt;
+                autoProbe.audioCodec = std::nullopt; autoProbe.ext = std::nullopt;
+                auto autoRp = resolve(autoProbe);
+                expConfig.codec      = (expCodecIsAdvancedOverride && expAdvCodecBuf[0])
+                    ? std::optional<std::string>(expAdvCodecBuf) : std::nullopt;
                 expConfig.maxBitrate = expAdvMaxBitrateBuf[0]  ? std::optional<std::string>(expAdvMaxBitrateBuf) : std::nullopt;
-                expConfig.ext        = expAdvExtBuf[0]         ? std::optional<std::string>(expAdvExtBuf)        : std::nullopt;
-                expConfig.extraArgs  = expAdvExtraArgsBuf[0]   ? std::optional<std::string>(expAdvExtraArgsBuf)  : std::nullopt;
-                expConfig.videoArgs  = expAdvVideoArgsBuf[0]   ? std::optional<std::string>(expAdvVideoArgsBuf)  : std::nullopt;
+                expConfig.ext        = (expAdvExtBuf[0] && expAdvExtBuf != autoRp.ext)
+                    ? std::optional<std::string>(expAdvExtBuf) : std::nullopt;
+                expConfig.extraArgs  = (expAdvExtraArgsBuf[0] && expAdvExtraArgsBuf != autoRp.extraArgs)
+                    ? std::optional<std::string>(expAdvExtraArgsBuf) : std::nullopt;
+                expConfig.videoArgs  = (expAdvVideoArgsBuf[0] && expAdvVideoArgsBuf != autoRp.videoArgs)
+                    ? std::optional<std::string>(expAdvVideoArgsBuf) : std::nullopt;
                 expConfig.audioArgs  = expAdvAudioArgsBuf[0]   ? std::optional<std::string>(expAdvAudioArgsBuf)  : std::nullopt;
-                expConfig.audioCodec = expAdvAudioCodecBuf[0]  ? std::optional<std::string>(expAdvAudioCodecBuf) : std::nullopt;
+                expConfig.audioCodec = (expAdvAudioCodecBuf[0] && expAdvAudioCodecBuf != autoRp.audioCodec)
+                    ? std::optional<std::string>(expAdvAudioCodecBuf) : std::nullopt;
                 if (expAdvCrfBuf[0]) {
-                    if (auto v = toasty::parseInteger<int>(expAdvCrfBuf)) expConfig.crf = *v;
+                    if (auto v = toasty::parseInteger<int>(expAdvCrfBuf); v && *v != autoRp.crf)
+                        expConfig.crf = *v;
+                    else
+                        expConfig.crf = std::nullopt;
                 } else expConfig.crf = std::nullopt;
                 if (auto v = geode::utils::numFromString<float>(expAdvSecondsAfterBuf))
                     expConfig.secondsAfter = v.unwrapOr(3.0f);
@@ -3556,7 +3564,7 @@ void MenuInterface::drawRenderDisplaySection() {
         bool rendering = engine->renderer.recording;
         bool isLossless = expConfig.tier == RenderQualityTier::Lossless;
         bool customVideoFilter = expAdvVideoArgsBuf[0]
-            && strcmp(expAdvVideoArgsBuf, kDefaultVideoArgs) != 0;
+            && !isAutoAdvancedVideoArgs(expAdvVideoArgsBuf);
         bool apiLimited = resolveProbeFfmpegPath().empty();
 
         ImGui::BeginDisabled(rendering);
@@ -4808,7 +4816,7 @@ void MenuInterface::drawSettingsTab() {
 
     bool expRendererPrev = mod->getSavedValue<bool>("experimental_new_renderer", false);
     bool expRenderer = expRendererPrev;
-    if (Widgets::ToggleSwitch("New Render Engine [!] beta", &expRenderer, theme, anim)) {
+    if (Widgets::ToggleSwitch("New Render Engine", &expRenderer, theme, anim)) {
         if (expRenderer) {
             ImGui::OpenPopup("##ExpRendererWarn");
         } else {
@@ -4864,7 +4872,7 @@ void MenuInterface::drawSettingsTab() {
     ImGui::PopStyleVar(2);
 
     bool expTTR3Conversion = mod->getSavedValue<bool>("experimental_ttr3_conversion", false);
-    if (Widgets::ToggleSwitch("TTR3 Conversion Method [!] experimental", &expTTR3Conversion, theme, anim)) {
+    if (Widgets::ToggleSwitch("TTR3 Conversion Method", &expTTR3Conversion, theme, anim)) {
         mod->setSavedValue("experimental_ttr3_conversion", expTTR3Conversion);
     }
 
@@ -6135,16 +6143,28 @@ void MenuInterface::drawExpRenderTab() {
             if (auto v = toasty::parseInteger<unsigned>(expRenderFpsBuf))
                 expConfig.fps = *v;
 
-            expConfig.codec     = expAdvCodecBuf[0]      ? std::optional<std::string>(expAdvCodecBuf)      : std::nullopt;
+            RenderConfig autoProbe = expConfig;
+            autoProbe.codec = std::nullopt; autoProbe.crf = std::nullopt;
+            autoProbe.extraArgs = std::nullopt; autoProbe.videoArgs = std::nullopt;
+            autoProbe.audioCodec = std::nullopt; autoProbe.ext = std::nullopt;
+            auto autoRp = resolve(autoProbe);
+            expConfig.codec     = (expCodecIsAdvancedOverride && expAdvCodecBuf[0])
+                ? std::optional<std::string>(expAdvCodecBuf) : std::nullopt;
             expConfig.maxBitrate = expAdvMaxBitrateBuf[0] ? std::optional<std::string>(expAdvMaxBitrateBuf) : std::nullopt;
-            expConfig.ext       = expAdvExtBuf[0]         ? std::optional<std::string>(expAdvExtBuf)        : std::nullopt;
-            expConfig.extraArgs  = expAdvExtraArgsBuf[0]  ? std::optional<std::string>(expAdvExtraArgsBuf)  : std::nullopt;
-            expConfig.videoArgs  = expAdvVideoArgsBuf[0]  ? std::optional<std::string>(expAdvVideoArgsBuf)  : std::nullopt;
+            expConfig.ext       = (expAdvExtBuf[0] && expAdvExtBuf != autoRp.ext)
+                ? std::optional<std::string>(expAdvExtBuf) : std::nullopt;
+            expConfig.extraArgs  = (expAdvExtraArgsBuf[0] && expAdvExtraArgsBuf != autoRp.extraArgs)
+                ? std::optional<std::string>(expAdvExtraArgsBuf) : std::nullopt;
+            expConfig.videoArgs  = (expAdvVideoArgsBuf[0] && expAdvVideoArgsBuf != autoRp.videoArgs)
+                ? std::optional<std::string>(expAdvVideoArgsBuf) : std::nullopt;
             expConfig.audioArgs  = expAdvAudioArgsBuf[0]  ? std::optional<std::string>(expAdvAudioArgsBuf)  : std::nullopt;
-            expConfig.audioCodec = expAdvAudioCodecBuf[0] ? std::optional<std::string>(expAdvAudioCodecBuf) : std::nullopt;
+            expConfig.audioCodec = (expAdvAudioCodecBuf[0] && expAdvAudioCodecBuf != autoRp.audioCodec)
+                ? std::optional<std::string>(expAdvAudioCodecBuf) : std::nullopt;
             if (expAdvCrfBuf[0]) {
-                if (auto v = toasty::parseInteger<int>(expAdvCrfBuf))
+                if (auto v = toasty::parseInteger<int>(expAdvCrfBuf); v && *v != autoRp.crf)
                     expConfig.crf = *v;
+                else
+                    expConfig.crf = std::nullopt;
             } else {
                 expConfig.crf = std::nullopt;
             }
@@ -6266,7 +6286,6 @@ void MenuInterface::drawExpRenderTab() {
 
                 TierFinish tf = tierFinish(expConfig.tier);
                 expConfig.sharpen     = tf.sharpen;
-                expConfig.superSample = tf.superSample;
                 {
                     auto rp = resolve(expConfig);
                     snprintf(expAdvCodecBuf,      sizeof(expAdvCodecBuf),      "%s", rp.codec.c_str());
@@ -6425,7 +6444,7 @@ void MenuInterface::drawExpRenderTab() {
 
     {
         bool customVideoFilter = expAdvVideoArgsBuf[0]
-            && strcmp(expAdvVideoArgsBuf, kDefaultVideoArgs) != 0;
+            && !isAutoAdvancedVideoArgs(expAdvVideoArgsBuf);
         bool overridden = customVideoFilter || isLossless;
         imguiTextTrTip("Quality Colorspace", "Apply accurate BT.709 colorspace conversion. Needs ffmpeg.exe.");
         ImGui::SameLine(inputW);
@@ -6486,11 +6505,6 @@ void MenuInterface::drawExpRenderTab() {
         }
 
         ImGui::BeginDisabled(!expConfig.cinematicEnabled);
-
-        imguiTextTr("Hide Gameplay HUD");
-        ImGui::SameLine(inputW);
-        if (Widgets::ToggleSwitch("##cinematicHideHud", &expConfig.cinematicHideHud, theme, anim))
-            saveRenderConfig(expConfig);
 
         struct LetterboxOpt { const char* label; float ratio; };
         static constexpr LetterboxOpt kLetterbox[] = {

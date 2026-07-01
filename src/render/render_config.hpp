@@ -17,6 +17,16 @@ GpuVendor detectedGpuVendor();
 inline constexpr const char* kDefaultVideoArgs = "colorspace=all=bt709:iall=bt470bg:fast=1";
 inline constexpr const char* kDefaultVideoArgs10Bit = "colorspace=all=bt709:iall=bt470bg";
 inline constexpr const char* kFastColorTags = "-colorspace bt709 -color_primaries bt709 -color_trc bt709";
+inline constexpr const char* kAutoExtraArgsRgb    = "-pix_fmt rgb24";
+inline constexpr const char* kAutoExtraArgs8Bit   = "-pix_fmt yuv420p";
+inline constexpr const char* kAutoExtraArgs10Bit  = "-pix_fmt yuv420p10le";
+
+inline bool isAutoAdvancedVideoArgs(const std::string& s) {
+    return s == kDefaultVideoArgs || s == kDefaultVideoArgs10Bit;
+}
+inline bool isAutoAdvancedExtraArgs(const std::string& s) {
+    return s == kAutoExtraArgsRgb || s == kAutoExtraArgs8Bit || s == kAutoExtraArgs10Bit;
+}
 struct RenderConfig {
     RenderQualityTier tier      = RenderQualityTier::Balanced;
     bool              useGpu    = true;
@@ -39,7 +49,6 @@ struct RenderConfig {
     bool  preferSpeed       = false;
 
     bool  cinematicEnabled   = false;
-    bool  cinematicHideHud   = true;
     float cinematicLetterbox = 0.f;
     bool  cinematicSmoothCam = true;
     float cineContrast       = 1.f;   // 1.0 = neutral

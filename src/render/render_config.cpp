@@ -439,7 +439,6 @@ void saveRenderConfig(const RenderConfig& cfg) {
     mod->setSavedValue("exp_render_adv_ext",            cfg.ext.value_or(""));
     mod->setSavedValue("exp_render_codec_family",       static_cast<int64_t>(cfg.codecFamily));
     mod->setSavedValue("exp_render_cinematic",          cfg.cinematicEnabled);
-    mod->setSavedValue("exp_render_cinematic_hide_hud", cfg.cinematicHideHud);
     mod->setSavedValue("exp_render_cinematic_letterbox", static_cast<double>(cfg.cinematicLetterbox));
     mod->setSavedValue("exp_render_cinematic_smoothcam", cfg.cinematicSmoothCam);
     mod->setSavedValue("exp_render_cine_contrast",      static_cast<double>(cfg.cineContrast));
@@ -507,7 +506,6 @@ RenderConfig loadRenderConfig() {
     if (!advExt.empty()) cfg.ext = advExt;
 
     cfg.cinematicEnabled   = mod->getSavedValue<bool>("exp_render_cinematic", false);
-    cfg.cinematicHideHud   = mod->getSavedValue<bool>("exp_render_cinematic_hide_hud", true);
     cfg.cinematicLetterbox = static_cast<float>(mod->getSavedValue<double>("exp_render_cinematic_letterbox", 0.0));
     cfg.cinematicSmoothCam = mod->getSavedValue<bool>("exp_render_cinematic_smoothcam", true);
     cfg.cineContrast    = static_cast<float>(mod->getSavedValue<double>("exp_render_cine_contrast", 1.0));

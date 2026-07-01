@@ -36,6 +36,9 @@ static constexpr int kMobileMp4AudioBitrateKbps = 192;
 static constexpr double kRenderAudioFadeDuration = 2.0;
 static constexpr double kRenderAudioFadeOutLead = 3.5;
 
+static constexpr double kCinematicSmoothTau        = 0.05;  // seconds (fps-independent lag)
+static constexpr float  kCinematicSmoothMaxLagFrac = 0.10f; // max drift, fraction of screen
+
 static int64_t parseBitrateToBps(const std::string& s) {
     int64_t num = 0;
     size_t i = 0;
@@ -1143,7 +1146,12 @@ void RenderTexture::releasePbo(int idx) {
     if (!m_pboMapped[idx]) return;
     {
         std::unique_lock<std::mutex> lk(m_copyMutex);
-        m_copyCv.wait(lk, [this, idx] { return !m_pboCopyBusy[idx]; });
+        while (!m_copyCv.wait_for(lk, std::chrono::milliseconds(30),
+                                   [this, idx] { return !m_pboCopyBusy[idx]; })) {
+            lk.unlock();
+            cocos2d::CCEGLView::get()->pollEvents();
+            lk.lock();
+        }
     }
     glBindBuffer(GL_PIXEL_PACK_BUFFER, m_pbos[idx]);
     glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
@@ -1208,10 +1216,12 @@ void RenderTexture::capture(FrameCaptureService& frameCapture, cocos2d::CCNode* 
             glGetFloatv(GL_COLOR_CLEAR_VALUE, savedClear);
             glEnable(GL_SCISSOR_TEST);
             glClearColor(0.f, 0.f, 0.f, 1.f);
-            glScissor(0, 0, static_cast<GLsizei>(width), letterboxBarPx);
+            int sceneBarPx = static_cast<int>(
+                std::lround(static_cast<double>(letterboxBarPx) * sceneHeight / height));
+            glScissor(0, 0, static_cast<GLsizei>(sceneWidth), sceneBarPx);
             glClear(GL_COLOR_BUFFER_BIT);
-            glScissor(0, static_cast<GLint>(height) - letterboxBarPx,
-                      static_cast<GLsizei>(width), letterboxBarPx);
+            glScissor(0, static_cast<GLint>(sceneHeight) - sceneBarPx,
+                      static_cast<GLsizei>(sceneWidth), sceneBarPx);
             glClear(GL_COLOR_BUFFER_BIT);
             glDisable(GL_SCISSOR_TEST);
             glClearColor(savedClear[0], savedClear[1], savedClear[2], savedClear[3]);
@@ -1360,10 +1370,6 @@ void Renderer::detectGpuVendor() {
 #endif
 }
 
-// exponential ease factor for the cinematic camera: each captured frame moves this
-// fraction of the way toward the real camera, smoothing GD's snappy follow
-static constexpr float kCinematicSmoothAlpha = 0.15f;
-
 void Renderer::captureFrame(bool reuseLastScene) {
     if (!recording) {
         return;
@@ -1371,14 +1377,6 @@ void Renderer::captureFrame(bool reuseLastScene) {
 
     PlayLayer* pl = PlayLayer::get();
     bool cine = cinematicEnabled && pl && !reuseLastScene;
-
-    CCNode* uiLayer = (cine && cinematicHideHud && pl->m_uiLayer)
-        ? static_cast<CCNode*>(pl->m_uiLayer) : nullptr;
-    bool uiWasVisible = false;
-    if (uiLayer) {
-        uiWasVisible = uiLayer->isVisible();
-        uiLayer->setVisible(false);
-    }
 
     CCNode* objLayer = (cine && cinematicSmoothCam && pl->m_objectLayer)
         ? static_cast<CCNode*>(pl->m_objectLayer) : nullptr;
@@ -1389,7 +1387,15 @@ void Renderer::captureFrame(bool reuseLastScene) {
             m_smoothCamPos = realCamPos;
             m_smoothCamPrimed = true;
         } else {
-            m_smoothCamPos = m_smoothCamPos + (realCamPos - m_smoothCamPos) * kCinematicSmoothAlpha;
+            double dt = fps > 0 ? 1.0 / static_cast<double>(fps) : 1.0 / 60.0;
+            float alpha = static_cast<float>(1.0 - std::exp(-dt / kCinematicSmoothTau));
+            m_smoothCamPos = m_smoothCamPos + (realCamPos - m_smoothCamPos) * alpha;
+
+            cocos2d::CCSize win = CCDirector::sharedDirector()->getWinSize();
+            float maxLagX = win.width  * kCinematicSmoothMaxLagFrac;
+            float maxLagY = win.height * kCinematicSmoothMaxLagFrac;
+            m_smoothCamPos.x = std::clamp(m_smoothCamPos.x, realCamPos.x - maxLagX, realCamPos.x + maxLagX);
+            m_smoothCamPos.y = std::clamp(m_smoothCamPos.y, realCamPos.y - maxLagY, realCamPos.y + maxLagY);
         }
         objLayer->setPosition(m_smoothCamPos);
     }
@@ -1407,7 +1413,6 @@ void Renderer::captureFrame(bool reuseLastScene) {
     renderTex.capture(frameCapture, watermarkLabel, reuseLastScene);
 
     if (objLayer) objLayer->setPosition(realCamPos);
-    if (uiLayer) uiLayer->setVisible(uiWasVisible);
 }
 
 void RenderTexture::flushPbo(FrameCaptureService& frameCapture) {
@@ -1455,8 +1460,10 @@ void Renderer::changeRes(bool og) {
         view->m_fScaleY = ogScaleY;
     } else {
         cocos2d::CCSize res = computeRenderResolution(width, height, ogRes.height);
-        float scaleX = static_cast<float>(width) / res.width;
-        float scaleY = static_cast<float>(height) / res.height;
+        unsigned fbW = renderTex.sceneWidth  >= width  ? renderTex.sceneWidth  : width;
+        unsigned fbH = renderTex.sceneHeight >= height ? renderTex.sceneHeight : height;
+        float scaleX = static_cast<float>(fbW) / res.width;
+        float scaleY = static_cast<float>(fbH) / res.height;
         CCDirector::sharedDirector()->m_obWinSizeInPoints = res;
         view->setDesignResolutionSize(res.width, res.height, ResolutionPolicy::kResolutionExactFit);
         view->m_fScaleX = scaleX;
@@ -1668,13 +1675,10 @@ void Renderer::start(const RenderConfig& config) {
     hideLevelComplete = config.hideLevelComplete;
 
     cinematicEnabled   = config.cinematicEnabled;
-    cinematicHideHud   = config.cinematicEnabled && config.cinematicHideHud;
     cinematicLetterbox = config.cinematicEnabled ? config.cinematicLetterbox : 0.f;
     cinematicSmoothCam = config.cinematicEnabled && config.cinematicSmoothCam;
     m_smoothCamPrimed  = false;
 
-    // AV1, VP8/VP9, and H.266/VVC rely on encoders (libsvtav1/libvpx/libvvenc, vp9_qsv)
-    // that the bundled FFmpeg API build doesn't carry, so they require a real ffmpeg.exe.
     bool familyNeedsExe = config.codecFamily == RenderCodecFamily::AV1
                        || config.codecFamily == RenderCodecFamily::VP8
                        || config.codecFamily == RenderCodecFamily::VP9
@@ -1785,7 +1789,7 @@ void Renderer::start() {
     if (!m_resolvedParams.has_value()) {
         // classic render tab has no cinematic options; make sure a prior experimental
         // cinematic render doesn't leak its settings into this one
-        cinematicEnabled = cinematicHideHud = cinematicSmoothCam = false;
+        cinematicEnabled = cinematicSmoothCam = false;
         cinematicLetterbox = 0.f;
         m_smoothCamPrimed = false;
 
@@ -1933,11 +1937,13 @@ void Renderer::start() {
     // so a 4K render doesn't balloon the pool (10 RGB frames at 4K is ~248 MB). The pool
     // holds depth+2 buffers; low resolutions still get the full depth essentially for free,
     // while at 4K the encoder is the bottleneck so a shallower queue costs no throughput.
+    bool heavyCpuFilterChain = m_resolvedParams.has_value()
+        && (m_resolvedParams->tenBit || m_resolvedParams->sharpen > 0 || !m_resolvedParams->gradeFilter.empty());
     size_t bytesPerFrame = static_cast<size_t>(width) * static_cast<size_t>(height)
         * (renderTex.nv12 ? 3 : 6) / 2;
-    constexpr size_t kFrameQueueBudget = 96ull * 1024 * 1024;
-    size_t queueDepth = bytesPerFrame ? kFrameQueueBudget / bytesPerFrame : 8;
-    queueDepth = std::clamp<size_t>(queueDepth, 3, 8);
+    size_t frameQueueBudget = (heavyCpuFilterChain ? 512ull : 96ull) * 1024 * 1024;
+    size_t queueDepth = bytesPerFrame ? frameQueueBudget / bytesPerFrame : 8;
+    queueDepth = std::clamp<size_t>(queueDepth, 3, heavyCpuFilterChain ? 48 : 8);
     frameCapture.configure(bytesPerFrame, queueDepth);
     changeRes(false);
     resetSimulationTimingState();
