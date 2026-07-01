@@ -1169,6 +1169,11 @@ public:
         return activeMacro ? &activeMacro->anchors : nullptr;
     }
 
+    bool activeAnchorsArePositionOnly() const {
+        auto const* anchors = activeAnchors();
+        return anchors && !anchors->empty() && anchors->front().positionOnly;
+    }
+
     AnchorRngState captureRngState() const {
         AnchorRngState rng;
         rng.fastRandState = GameToolbox::getfast_srand();

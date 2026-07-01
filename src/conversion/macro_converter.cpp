@@ -161,10 +161,12 @@ public:
 
     int32_t varI32() {
         uint64_t value = varU64();
-        if (value > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        int64_t signedValue = static_cast<int64_t>(value);
+        if (signedValue < static_cast<int64_t>(std::numeric_limits<int32_t>::min()) ||
+            signedValue > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
             throw FormatError("varint exceeds int32");
         }
-        return static_cast<int32_t>(value);
+        return static_cast<int32_t>(signedValue);
     }
 
     std::string gdr2String() {
@@ -439,6 +441,10 @@ static void addInput(
     });
 }
 
+static double gdrSourceFrameToImportFrame(int64_t gdrFrame) {
+    return static_cast<double>(gdrFrame >= 1 ? gdrFrame - 1 : 0);
+}
+
 static bool inputLess(ImportedInput const& a, ImportedInput const& b) {
     if (a.time != b.time) return a.time < b.time;
     if (a.sourceFrame != b.sourceFrame) return a.sourceFrame < b.sourceFrame;
@@ -479,6 +485,19 @@ static void resolveSameTickButtonCollisions(ImportedReplay& replay) {
                 if (!replay.inputs[indices.front()].pressed) {
                     continue;
                 }
+
+                // A single press+release pair on one tick is just a tap; vanilla tick
+                // playback fires both transitions in that tick and the activation registers
+                // correctly. Only a frame carrying two or more *presses* (genuine re-taps)
+                // cannot be reproduced on a single tick, so only those need sub-tick spreading
+                // -- and escalating to CBS. Escalating taps needlessly forces the whole macro
+                // into CBS, which also switches the physics-stepping model away from the one
+                // the source was recorded under and diverges playback.
+                size_t pressCount = 0;
+                for (size_t idx : indices) {
+                    if (replay.inputs[idx].pressed) ++pressCount;
+                }
+                if (pressCount < 2) continue;
 
                 double baseTime = static_cast<double>(tick) / fps;
                 double fractionStep = 1.0 / static_cast<double>(indices.size());
@@ -919,7 +938,8 @@ static ImportedReplay parseXdBot(std::vector<uint8_t> const& data) {
         bool pressed = std::stoi(parts[1]) == 1;
         int button = std::stoi(parts[2]);
         bool player1 = std::stoi(parts[3]) == 1;
-        addInput(replay, static_cast<double>(frame) / replay.fps, frame, button, !player1, pressed);
+        double importFrame = gdrSourceFrameToImportFrame(frame);
+        addInput(replay, importFrame / replay.fps, importFrame, button, !player1, pressed);
     }
 
     finishImport(replay);
@@ -1753,6 +1773,66 @@ static ImportedReplay parseReplayEngine1(std::vector<uint8_t> const& data) {
     return replay;
 }
 
+static PlaybackAnchor makePositionFixAnchor(
+    int64_t frame,
+    float p1x, float p1y, float p1rotation, bool p1HasRotation,
+    bool hasPlayer2, float p2x, float p2y, float p2rotation, bool p2HasRotation
+) {
+    PlaybackAnchor anchor;
+    anchor.tick = static_cast<int>(std::clamp<int64_t>(frame, 0, std::numeric_limits<int32_t>::max()));
+    anchor.positionOnly = true;
+    anchor.player1.motion.position = cocos2d::CCPoint{ p1x, p1y };
+    anchor.player1.motion.rotation = p1rotation;
+    anchor.hasRotation = p1HasRotation;
+    if (hasPlayer2) {
+        anchor.hasPlayer2 = true;
+        anchor.player2.motion.position = cocos2d::CCPoint{ p2x, p2y };
+        anchor.player2.motion.rotation = p2rotation;
+        anchor.player2HasRotation = p2HasRotation;
+    }
+    return anchor;
+}
+
+static bool decodeGdrFrameFixExtension(ByteReader& reader, size_t extEnd, ImportedReplay& replay) {
+    if (reader.position() >= extEnd) return false;
+    int64_t count = reader.varI32();
+    if (count <= 0) return false;
+    size_t available = extEnd - reader.position();
+    if (static_cast<size_t>(count) > available / 24 + 1) return false;
+
+    double fps = safeFps(replay.fps);
+    std::vector<PlaybackAnchor> anchors;
+    anchors.reserve(static_cast<size_t>(count));
+    int64_t maxFrame = 0;
+    int64_t previousFrame = -1;
+    for (int64_t i = 0; i < count; ++i) {
+        if (reader.position() + 26 > extEnd) return false;
+        int64_t frame = reader.varI32();
+        float p1x = reader.f32be();
+        float p1y = reader.f32be();
+        float p1rot = reader.f32be();
+        uint8_t p1rotate = reader.u8();
+        float p2x = reader.f32be();
+        float p2y = reader.f32be();
+        float p2rot = reader.f32be();
+        uint8_t p2rotate = reader.u8();
+        if (frame < 0 || frame <= previousFrame) return false;
+        previousFrame = frame;
+
+        bool hasPlayer2 = p2x != 0.0f || p2y != 0.0f;
+        if (hasPlayer2) replay.twoPlayerMode = true;
+        anchors.push_back(makePositionFixAnchor(
+            frame, p1x, p1y, p1rot, p1rotate != 0,
+            hasPlayer2, p2x, p2y, p2rot, p2rotate != 0));
+        maxFrame = std::max(maxFrame, frame);
+    }
+
+    if (anchors.empty() || reader.position() != extEnd) return false;
+    replay.anchors = std::move(anchors);
+    replay.duration = std::max(replay.duration, static_cast<double>(maxFrame) / fps);
+    return true;
+}
+
 static ImportedReplay parseGDR2(std::vector<uint8_t> const& data) {
     if (!hasMagic(data, "GDR")) throw FormatError("invalid GDR2 magic");
     ByteReader reader(data);
@@ -1772,14 +1852,29 @@ static ImportedReplay parseGDR2(std::vector<uint8_t> const& data) {
     reader.varI32();
     reader.boolean();
     replay.platformerMode = reader.boolean();
-    reader.gdr2String();
+    std::string botName = reader.gdr2String();
     reader.varI32();
     replay.levelId = reader.varI32();
     replay.levelName = reader.gdr2String();
     int32_t extSize = reader.varI32();
     if (extSize < 0) throw FormatError("invalid GDR2 extension size");
-    reader.skip(static_cast<size_t>(extSize));
-    if (extSize > 0 || hasExtension) {
+    size_t extEnd = reader.position() + static_cast<size_t>(extSize);
+    if (extEnd > data.size()) throw FormatError("GDR2 extension exceeds file");
+
+    bool decodedFixes = false;
+    if (botName == "xdBot" && extSize > 0) {
+        try {
+            decodedFixes = decodeGdrFrameFixExtension(reader, extEnd, replay);
+        } catch (std::exception const&) {
+            decodedFixes = false;
+            replay.anchors.clear();
+        }
+    }
+    reader.seek(extEnd);
+    if (decodedFixes) {
+        replay.hasDecodedGdr2Extensions = true;
+        addWarningOnce(replay, "Imported frame-fix positions so converted playback follows its recorded path.");
+    } else if (extSize > 0 || hasExtension) {
         addWarningOnce(replay, "GDR2 extensions were imported as inputs only; custom physics data was skipped.");
     }
 
@@ -1796,20 +1891,24 @@ static ImportedReplay parseGDR2(std::vector<uint8_t> const& data) {
     }
 
     auto readInputs = [&](int32_t count, bool player2) {
-        uint64_t frame = 0;
+        int64_t frame = 0;
         for (int32_t i = 0; i < count; ++i) {
-            uint64_t packed = static_cast<uint64_t>(reader.varI32());
+            int32_t packed = reader.varI32();
             int button = 1;
             bool pressed = false;
+            int64_t delta;
             if (replay.platformerMode) {
-                frame += packed >> 3;
+                delta = packed >> 3;
                 button = static_cast<int>((packed >> 1) & 3);
                 pressed = (packed & 1) != 0;
             } else {
-                frame += packed >> 1;
+                delta = packed >> 1;
                 pressed = (packed & 1) != 0;
             }
-            addInput(replay, static_cast<double>(frame) / replay.fps, static_cast<int64_t>(frame), button, player2, pressed);
+            frame += delta;
+            if (frame < 0) throw FormatError("GDR2 input frame underflowed");
+            double importFrame = gdrSourceFrameToImportFrame(frame);
+            addInput(replay, importFrame / replay.fps, importFrame, button, player2, pressed);
             if (hasExtension) {
                 int32_t inputExtSize = reader.varI32();
                 if (inputExtSize < 0) throw FormatError("invalid GDR2 input extension size");
@@ -1822,6 +1921,67 @@ static ImportedReplay parseGDR2(std::vector<uint8_t> const& data) {
 
     finishImport(replay);
     return replay;
+}
+
+static bool decodeGdrJsonFrameFixes(gdr::json::object_t const& root, ImportedReplay& replay) {
+    auto const* frameFixes = ReplayJson::getArray(root, "frameFixes");
+    if (!frameFixes || frameFixes->empty()) return false;
+
+    double fps = safeFps(replay.fps);
+    std::vector<PlaybackAnchor> anchors;
+    anchors.reserve(frameFixes->size());
+    int64_t maxFrame = 0;
+    for (auto const& entry : *frameFixes) {
+        auto const* fix = ReplayJson::asObject(entry);
+        if (!fix) continue;
+        auto frame = ReplayJson::getInteger<int64_t>(*fix, "frame");
+        if (!frame || *frame < 0) continue;
+
+        float p1x = 0.0f, p1y = 0.0f, p1rot = 0.0f;
+        bool p1HasRotation = false;
+        bool hasPlayer2 = false;
+        float p2x = 0.0f, p2y = 0.0f, p2rot = 0.0f;
+        bool p2HasRotation = false;
+
+        if (auto const* p1 = ReplayJson::getObject(*fix, "p1")) {
+            p1x = ReplayJson::getFloat<float>(*p1, "x").value_or(0.0f);
+            p1y = ReplayJson::getFloat<float>(*p1, "y").value_or(0.0f);
+            if (auto r = ReplayJson::getFloat<float>(*p1, "r")) {
+                p1rot = *r;
+                p1HasRotation = true;
+            }
+            if (auto const* p2 = ReplayJson::getObject(*fix, "p2")) {
+                hasPlayer2 = true;
+                p2x = ReplayJson::getFloat<float>(*p2, "x").value_or(0.0f);
+                p2y = ReplayJson::getFloat<float>(*p2, "y").value_or(0.0f);
+                if (auto r = ReplayJson::getFloat<float>(*p2, "r")) {
+                    p2rot = *r;
+                    p2HasRotation = true;
+                }
+            }
+        } else if (auto x = ReplayJson::getFloat<float>(*fix, "player1X")) {
+            p1x = *x;
+            p1y = ReplayJson::getFloat<float>(*fix, "player1Y").value_or(0.0f);
+            if (auto p2xValue = ReplayJson::getFloat<float>(*fix, "player2X")) {
+                hasPlayer2 = true;
+                p2x = *p2xValue;
+                p2y = ReplayJson::getFloat<float>(*fix, "player2Y").value_or(0.0f);
+            }
+        } else {
+            continue;
+        }
+
+        if (hasPlayer2) replay.twoPlayerMode = true;
+        anchors.push_back(makePositionFixAnchor(
+            *frame, p1x, p1y, p1rot, p1HasRotation,
+            hasPlayer2, p2x, p2y, p2rot, p2HasRotation));
+        maxFrame = std::max(maxFrame, *frame);
+    }
+
+    if (anchors.empty()) return false;
+    replay.anchors = std::move(anchors);
+    replay.duration = std::max(replay.duration, static_cast<double>(maxFrame) / fps);
+    return true;
 }
 
 static ImportedReplay parseGdrJson(std::vector<uint8_t> const& data) {
@@ -1848,7 +2008,13 @@ static ImportedReplay parseGdrJson(std::vector<uint8_t> const& data) {
         int button = sanitizeButton(ReplayJson::getInteger<int>(*action, "btn").value_or(1));
         bool pressed = ReplayJson::getBool(*action, "down").value_or(false);
         bool player2 = ReplayJson::getBool(*action, "2p").value_or(false);
-        addInput(replay, static_cast<double>(*frame) / replay.fps, static_cast<double>(*frame), button, player2, pressed);
+        double importFrame = gdrSourceFrameToImportFrame(*frame);
+        addInput(replay, importFrame / replay.fps, importFrame, button, player2, pressed);
+    }
+
+    if (decodeGdrJsonFrameFixes(*object, replay)) {
+        replay.hasDecodedGdr2Extensions = true;
+        addWarningOnce(replay, "Imported frame-fix positions so converted playback follows its recorded path.");
     }
 
     finishImport(replay);
@@ -2108,6 +2274,7 @@ static double preparedDuration(
 
 static std::string conversionTargetExtension(ConversionTarget target) {
     switch (target) {
+        case ConversionTarget::TTR2: return ".ttr2";
         case ConversionTarget::TTR3: return ".ttr3";
         case ConversionTarget::GDR: return ".gdr";
     }
@@ -2283,6 +2450,10 @@ ConversionResult convertReplay(
         auto outputPath = outputDirectory / (outputName + conversionTargetExtension(target));
 
         if (target == ConversionTarget::TTR3) {
+            // TTR3 makes a frame-perfect guarantee, so it's gated on the source format
+            // actually carrying enough information to honor that -- this eligibility check
+            // is TTR3-specific and does NOT apply to TTR2 (see below), which has always been
+            // a best-effort conversion like GDR.
             TTR3InspectionFacts facts;
             facts.hasFractionalPlaintextFrames = imported->hasFractionalPlaintextFrames;
             facts.hasDecodedGdr2Extensions = imported->hasDecodedGdr2Extensions;
@@ -2320,8 +2491,52 @@ ConversionResult convertReplay(
         auto outputDuration = preparedDuration(*imported, inputs, result.fps);
         auto outputAccuracy = useCbsTiming ? AccuracyMode::CBS : AccuracyMode::Vanilla;
         if (useCbsTiming && target == ConversionTarget::GDR) {
-            addWarningOnce(*imported, "GDR output stores best-effort timing offsets only.");
+            addWarningOnce(*imported, "GDR output stores best-effort timing offsets; TTR2 keeps exact CBS timing.");
             result.warnings = imported->warnings;
+        }
+
+        if (target == ConversionTarget::TTR2) {
+            TTRMacro macro;
+            macro.author = std::move(author);
+            macro.name = outputName;
+            macro.persistedName = outputName;
+            macro.levelName = imported->levelName.empty() ? outputName : imported->levelName;
+            macro.levelId = imported->levelId;
+            macro.framerate = result.fps;
+            macro.duration = outputDuration;
+            macro.accuracyMode = outputAccuracy;
+            macro.platformerMode = imported->platformerMode;
+            macro.twoPlayerMode = imported->twoPlayerMode;
+            macro.exactCbsTiming = useCbsTiming;
+            macro.anchors = imported->anchors;
+            macro.recordTimestamp = static_cast<int64_t>(std::time(nullptr));
+            macro.inputs.reserve(inputs.size());
+            for (auto const& input : inputs) {
+                macro.recordAction(
+                    static_cast<int>(std::clamp<int64_t>(input.tick, 0, std::numeric_limits<int32_t>::max())),
+                    input.button,
+                    input.player2,
+                    input.pressed,
+                    useCbsTiming ? input.stepOffset : 0.0f,
+                    useCbsTiming ? input.cbsTimeOffset : -1.0
+                );
+            }
+            auto bytes = macro.serialize();
+            if (bytes.empty()) throw FormatError("Failed to serialize TTR2 output.");
+            std::ofstream output(outputPath, std::ios::binary);
+            output.write(reinterpret_cast<char const*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            if (!output) throw FormatError("Failed to write TTR2 output.");
+
+            result.ok = true;
+            result.outputName = outputName;
+            result.outputPath = outputPath;
+            std::ostringstream message;
+            message << "Converted " << result.inputCount << " inputs at " << result.fps
+                    << " TPS to " << outputName << conversionTargetExtension(target);
+            result.message = message.str();
+            geode::log::info("[TR-CONV][I003] TTR2 conversion finished: out={} inputs={} fps={:.1f} cbs={}",
+                toasty::pathToUtf8(result.outputPath), result.inputCount, result.fps, useCbsTiming);
+            return result;
         }
 
         MacroSequence macro;
@@ -2359,7 +2574,7 @@ ConversionResult convertReplay(
         message << "Converted " << result.inputCount << " inputs at " << result.fps
                 << " TPS to " << outputName << conversionTargetExtension(target);
         result.message = message.str();
-        geode::log::info("[TR-CONV][I003] GDR/TTR2 conversion finished: out={} inputs={} fps={:.1f} cbs={}",
+        geode::log::info("[TR-CONV][I003] GDR conversion finished: out={} inputs={} fps={:.1f} cbs={}",
             toasty::pathToUtf8(result.outputPath), result.inputCount, result.fps, useCbsTiming);
     } catch (std::exception const& ex) {
         result.ok = false;

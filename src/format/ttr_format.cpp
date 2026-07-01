@@ -506,8 +506,158 @@ void TTRMacro::truncateAfter(int tick) {
     }
 }
 
+static void writeHeader(std::vector<uint8_t>& buffer, TTRMacro const& macro) {
+    buffer.push_back('T');
+    buffer.push_back('T');
+    buffer.push_back('R');
+    buffer.push_back('2');
+
+    writeLE<uint16_t>(buffer, TTR2_FORMAT_VERSION);
+
+    uint32_t flags = 0;
+    AccuracyMode storedAccuracyMode = writableAccuracyMode(macro.accuracyMode);
+    bool hasExactCbsTiming = macro.exactCbsTiming || std::any_of(macro.inputs.begin(), macro.inputs.end(), [](TTRInput const& input) {
+        return std::isfinite(input.cbsTimeOffset) && input.cbsTimeOffset >= 0.0f;
+    });
+    if (!hasExactCbsTiming) {
+        hasExactCbsTiming = std::any_of(macro.persistenceAttempts.begin(), macro.persistenceAttempts.end(), [](TTRAttemptSegment const& attempt) {
+            return std::any_of(attempt.inputs.begin(), attempt.inputs.end(), [](TTRInput const& input) {
+                return std::isfinite(input.cbsTimeOffset) && input.cbsTimeOffset >= 0.0f;
+            });
+        });
+    }
+    if (storedAccuracyMode == AccuracyMode::CBS) flags |= TTR_FLAG_ACCURACY_CBS;
+    if (storedAccuracyMode == AccuracyMode::CBF) flags |= TTR_FLAG_ACCURACY_CBF;
+    if (usesTimedAccuracy(storedAccuracyMode) && hasExactCbsTiming) flags |= TTR_FLAG_EXACT_CBS_TIMING;
+    if (macro.recordedFromStartPos) flags |= TTR_FLAG_FROM_START_POS;
+    if (macro.platformerMode) flags |= TTR_FLAG_PLATFORMER;
+    if (macro.twoPlayerMode) flags |= TTR_FLAG_TWO_PLAYER;
+    if (macro.rngLocked) flags |= TTR_FLAG_RNG_LOCKED;
+    if (!macro.persistenceAttempts.empty()) flags |= TTR_FLAG_PERSISTENCE;
+    writeLE<uint32_t>(buffer, flags);
+
+    size_t headerSizePosition = buffer.size();
+    writeLE<uint32_t>(buffer, 0);
+
+    writeString(buffer, macro.author);
+    writeString(buffer, macro.name);
+    writeString(buffer, macro.levelName);
+    writeLE<int32_t>(buffer, macro.levelId);
+    writeLE<double>(buffer, macro.framerate);
+    writeLE<double>(buffer, macro.duration);
+    writeLE<uint32_t>(buffer, macro.gameVersion);
+    writeLE<float>(buffer, macro.startPosX);
+    writeLE<float>(buffer, macro.startPosY);
+    writeLE<uint32_t>(buffer, macro.rngSeed);
+    writeLE<int64_t>(buffer, macro.recordTimestamp);
+
+    uint32_t headerSize = static_cast<uint32_t>(buffer.size());
+    std::memcpy(buffer.data() + headerSizePosition, &headerSize, sizeof(uint32_t));
+}
+
+static void writeTTR2Inputs(std::vector<uint8_t>& payload, std::vector<TTRInput> const& inputList, bool storeExactCbsTiming) {
+    writeLE<uint32_t>(payload, static_cast<uint32_t>(inputList.size()));
+    int32_t previousInputTick = 0;
+    for (auto const& input : inputList) {
+        writeVarint(payload, static_cast<uint32_t>(input.tick - previousInputTick));
+        previousInputTick = input.tick;
+        writeLE<uint8_t>(payload, input.actionType);
+        writeLE<uint8_t>(payload, input.flags);
+        if (storeExactCbsTiming) {
+            writeLE<double>(payload, input.cbsTimeOffset);
+        }
+    }
+}
+
+// Anchor flag bits shared by the TTR2 anchor writer/reader.
+enum : uint8_t {
+    TTR2_ANCHOR_HAS_PLAYER2 = 1 << 0,
+    TTR2_ANCHOR_HAS_RNG = 1 << 1,
+    TTR2_ANCHOR_POSITION_ONLY = 1 << 2,
+    TTR2_ANCHOR_HAS_ROTATION = 1 << 3,
+    TTR2_ANCHOR_P2_HAS_ROTATION = 1 << 4,
+};
+
+static void writeTTR2Anchors(std::vector<uint8_t>& payload, std::vector<PlaybackAnchor> const& anchorList) {
+    writeLE<uint32_t>(payload, static_cast<uint32_t>(anchorList.size()));
+    int32_t previousAnchorTick = 0;
+    for (auto const& anchor : anchorList) {
+        writeVarint(payload, static_cast<uint32_t>(anchor.tick - previousAnchorTick));
+        previousAnchorTick = anchor.tick;
+
+        uint8_t anchorFlags = 0;
+        if (anchor.hasPlayer2) anchorFlags |= TTR2_ANCHOR_HAS_PLAYER2;
+
+        if (anchor.positionOnly) {
+            anchorFlags |= TTR2_ANCHOR_POSITION_ONLY;
+            if (anchor.hasRotation) anchorFlags |= TTR2_ANCHOR_HAS_ROTATION;
+            if (anchor.player2HasRotation) anchorFlags |= TTR2_ANCHOR_P2_HAS_ROTATION;
+            writeLE<uint8_t>(payload, anchorFlags);
+            writeLE<float>(payload, anchor.player1.motion.position.x);
+            writeLE<float>(payload, anchor.player1.motion.position.y);
+            writeLE<float>(payload, anchor.player1.motion.rotation);
+            if (anchor.hasPlayer2) {
+                writeLE<float>(payload, anchor.player2.motion.position.x);
+                writeLE<float>(payload, anchor.player2.motion.position.y);
+                writeLE<float>(payload, anchor.player2.motion.rotation);
+            }
+            continue;
+        }
+
+        if (anchor.rng.fastRandState != 0) anchorFlags |= TTR2_ANCHOR_HAS_RNG;
+        writeLE<uint8_t>(payload, anchorFlags);
+        writeAnchorPlayer(payload, anchor.player1, true);
+        writeLE<uint8_t>(payload, anchor.player1LatchMask);
+        if (anchor.hasPlayer2) {
+            writeAnchorPlayer(payload, anchor.player2, true);
+            writeLE<uint8_t>(payload, anchor.player2LatchMask);
+        }
+        if ((anchorFlags & TTR2_ANCHOR_HAS_RNG) != 0) {
+            writeLE<uint64_t>(payload, static_cast<uint64_t>(anchor.rng.fastRandState));
+        }
+    }
+}
+
 std::vector<uint8_t> TTRMacro::serialize() const {
-    return serializeTTR3();
+    return fileFormat == TTRFileFormat::TTR3 ? serializeTTR3() : serializeTTR2();
+}
+
+std::vector<uint8_t> TTRMacro::serializeTTR2() const {
+    std::vector<uint8_t> output;
+    output.reserve(256);
+    writeHeader(output, *this);
+    AccuracyMode storedAccuracyMode = writableAccuracyMode(accuracyMode);
+    bool storeExactCbsTiming = usesTimedAccuracy(storedAccuracyMode);
+
+    std::vector<uint8_t> payload;
+    payload.reserve(inputs.size() * (storeExactCbsTiming ? 11 : 3) + anchors.size() * 180 + checkpoints.size() * 16 + persistenceAttempts.size() * 32 + 16);
+
+    writeTTR2Inputs(payload, inputs, storeExactCbsTiming);
+    writeTTR2Anchors(payload, anchors);
+
+    writeLE<uint32_t>(payload, static_cast<uint32_t>(checkpoints.size()));
+    for (auto const& checkpoint : checkpoints) {
+        writeLE<int32_t>(payload, checkpoint.tick);
+        writeLE<uint64_t>(payload, checkpoint.rngState);
+        writeLE<int32_t>(payload, checkpoint.priorTick);
+    }
+
+    writeLE<uint32_t>(payload, static_cast<uint32_t>(persistenceAttempts.size()));
+    for (auto const& attempt : persistenceAttempts) {
+        writeLE<int32_t>(payload, attempt.deathTick);
+        writeLE<uint8_t>(payload, attempt.deathPlayer2 ? 1 : 0);
+        writeTTR2Inputs(payload, attempt.inputs, storeExactCbsTiming);
+        writeTTR2Anchors(payload, attempt.anchors);
+    }
+
+    std::vector<uint8_t> compressedPayload;
+    if (!zlibCompress(payload, compressedPayload)) {
+        log::warn("[TTR] Failed to compress macro payload");
+        return {};
+    }
+    writeLE<uint32_t>(output, static_cast<uint32_t>(payload.size()));
+    output.insert(output.end(), compressedPayload.begin(), compressedPayload.end());
+    return output;
 }
 
 std::vector<uint8_t> TTRMacro::serializeTTR3() const {
@@ -768,9 +918,11 @@ static void readTTR2Anchors(
     TTRMacro* macro,
     std::vector<PlaybackAnchor>& anchorList
 ) {
-    size_t minAnchorBytes = 150;
+    // A position-only anchor is the smallest record (tick varint + flag + 12 bytes), so the
+    // per-entry floor is kept low; readCount still bounds the count against the bytes left.
+    size_t minAnchorBytes = 10;
     uint32_t anchorCount = readCount(payloadCtx, minAnchorBytes, "anchor");
-    anchorList.reserve(anchorList.size() + anchorCount);
+    anchorList.reserve(anchorList.size() + std::min<uint32_t>(anchorCount, 1u << 20));
     int32_t previousAnchorTick = 0;
     for (uint32_t index = 0; index < anchorCount && !payloadCtx.failed; ++index) {
         PlaybackAnchor anchor;
@@ -778,14 +930,33 @@ static void readTTR2Anchors(
         anchor.tick = previousAnchorTick;
 
         uint8_t anchorFlags = readLE<uint8_t>(payloadCtx);
-        anchor.hasPlayer2 = (anchorFlags & (1 << 0)) != 0;
+        anchor.hasPlayer2 = (anchorFlags & TTR2_ANCHOR_HAS_PLAYER2) != 0;
+
+        if ((anchorFlags & TTR2_ANCHOR_POSITION_ONLY) != 0) {
+            anchor.positionOnly = true;
+            anchor.hasRotation = (anchorFlags & TTR2_ANCHOR_HAS_ROTATION) != 0;
+            anchor.player2HasRotation = (anchorFlags & TTR2_ANCHOR_P2_HAS_ROTATION) != 0;
+            anchor.player1.motion.position.x = readLE<float>(payloadCtx);
+            anchor.player1.motion.position.y = readLE<float>(payloadCtx);
+            anchor.player1.motion.rotation = readLE<float>(payloadCtx);
+            if (anchor.hasPlayer2) {
+                anchor.player2.motion.position.x = readLE<float>(payloadCtx);
+                anchor.player2.motion.position.y = readLE<float>(payloadCtx);
+                anchor.player2.motion.rotation = readLE<float>(payloadCtx);
+            }
+            if (!payloadCtx.failed) {
+                anchorList.push_back(anchor);
+            }
+            continue;
+        }
+
         anchor.player1 = readAnchorPlayer(payloadCtx, true);
         anchor.player1LatchMask = readLE<uint8_t>(payloadCtx);
         if (anchor.hasPlayer2) {
             anchor.player2 = readAnchorPlayer(payloadCtx, true);
             anchor.player2LatchMask = readLE<uint8_t>(payloadCtx);
         }
-        if ((anchorFlags & (1 << 1)) != 0) {
+        if ((anchorFlags & TTR2_ANCHOR_HAS_RNG) != 0) {
             anchor.rng.fastRandState = static_cast<uintptr_t>(readLE<uint64_t>(payloadCtx));
         }
         anchor.rng.locked = macro->rngLocked;

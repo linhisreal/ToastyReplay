@@ -14,7 +14,7 @@
 using namespace geode::prelude;
 
 #define TTR_FORMAT_VERSION 6
-#define TTR2_FORMAT_VERSION 2
+#define TTR2_FORMAT_VERSION 3
 #define TTR_MAGIC "TTR"
 #define TTR2_MAGIC "TTR2"
 
@@ -126,6 +126,7 @@ public:
     void recordAnchor(std::vector<PlaybackAnchor>& target, int tick, PlayerObject* p1, PlayerObject* p2, bool isPlatformer, bool isDual = true);
     void truncateAfter(int tick);
     std::vector<uint8_t> serialize() const;
+    std::vector<uint8_t> serializeTTR2() const;
     std::vector<uint8_t> serializeTTR3() const;
     static TTRMacro* deserialize(std::vector<uint8_t> const& data);
     void persist();

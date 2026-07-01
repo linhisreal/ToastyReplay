@@ -655,8 +655,15 @@ class $modify(MacroEngineBaseLayer, GJBaseGameLayer) {
             return GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         }
 
+        bool const earlyPositionOnlyPlayback = engine->engineMode == MODE_EXECUTE
+            && !executingCBS
+            && engine->activeAnchorsArePositionOnly();
+
         if (executingCBS) {
             queueCBSPlaybackInputs(tick, tick + engine->tickOffset, stepDelta, dt);
+        }
+        if (earlyPositionOnlyPlayback) {
+            handlePlaybackPhase(*tickOpt);
         }
 
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
@@ -670,7 +677,7 @@ class $modify(MacroEngineBaseLayer, GJBaseGameLayer) {
 
         if (engine->engineMode == MODE_CAPTURE) {
             handleRecordingPhase(*tickOpt);
-        } else if (engine->engineMode == MODE_EXECUTE) {
+        } else if (engine->engineMode == MODE_EXECUTE && !earlyPositionOnlyPlayback) {
             handlePlaybackPhase(*tickOpt);
         }
     }

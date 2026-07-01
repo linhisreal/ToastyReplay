@@ -338,6 +338,9 @@ struct PlaybackAnchor {
     int tick = 0;
     double timeSeconds = -1.0;
     bool hasPlayer2 = false;
+    bool positionOnly = false;
+    bool hasRotation = false;
+    bool player2HasRotation = false;
     PlayerStateBundle player1;
     PlayerStateBundle player2;
     AnchorRngState rng;

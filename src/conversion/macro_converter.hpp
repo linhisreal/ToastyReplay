@@ -54,6 +54,7 @@ enum class ReplayFormat {
 };
 
 enum class ConversionTarget {
+    TTR2,
     TTR3,
     GDR,
 };

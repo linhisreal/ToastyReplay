@@ -341,6 +341,25 @@ bool AnchorReconciler::reconcile(
     PlaybackAnchor const& anchor,
     bool force
 ) {
+    if (anchor.positionOnly) {
+        bool changed = false;
+        if (player1) {
+            player1->setPosition(anchor.player1.motion.position);
+            if (anchor.hasRotation) {
+                player1->setRotation(anchor.player1.motion.rotation);
+            }
+            changed = true;
+        }
+        if (anchor.hasPlayer2 && player2) {
+            player2->setPosition(anchor.player2.motion.position);
+            if (anchor.player2HasRotation) {
+                player2->setRotation(anchor.player2.motion.rotation);
+            }
+            changed = true;
+        }
+        return changed;
+    }
+
     bool changed = false;
     bool syncPlayer1 = force || PlayerStateRestorer::needsReconciliation(player1, anchor.player1);
     bool syncPlayer2 = anchor.hasPlayer2 && (force || PlayerStateRestorer::needsReconciliation(player2, anchor.player2));

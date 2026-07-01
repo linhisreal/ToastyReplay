@@ -2658,7 +2658,7 @@ void MenuInterface::drawReplayTab() {
             replayConvertSelectedPath = pathKey;
             std::strncpy(replayConvertNameBuffer, entry.stem.c_str(), sizeof(replayConvertNameBuffer) - 1);
             replayConvertNameBuffer[sizeof(replayConvertNameBuffer) - 1] = '\0';
-            replayConvertTargetTTR = true;
+            replayConvertTarget = toasty::conversion::ConversionTarget::TTR2;
             replayConvertStatus.clear();
             replayConvertWarnings.clear();
             replayConvertStatusOk = false;
@@ -2737,14 +2737,27 @@ void MenuInterface::drawReplayTab() {
         }
 
         if (selectedForeign->supported) {
+            using toasty::conversion::ConversionTarget;
+            bool showTTR3Option = Mod::get()->getSavedValue<bool>("experimental_ttr3_conversion", false);
+            if (!showTTR3Option && replayConvertTarget == ConversionTarget::TTR3) {
+                replayConvertTarget = ConversionTarget::TTR2;
+            }
+
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + listPadX);
-            float targetW = (ImGui::GetContentRegionAvail().x - listPadX - 10.0f) / 2.0f;
-            if (Widgets::PillButton("TTR2##convertTarget", replayConvertTargetTTR, targetW, theme, anim)) {
-                replayConvertTargetTTR = true;
+            int pillCount = showTTR3Option ? 3 : 2;
+            float targetW = (ImGui::GetContentRegionAvail().x - listPadX - 10.0f * (pillCount - 1)) / pillCount;
+            if (Widgets::PillButton("TTR2##convertTarget", replayConvertTarget == ConversionTarget::TTR2, targetW, theme, anim)) {
+                replayConvertTarget = ConversionTarget::TTR2;
             }
             ImGui::SameLine(0, 10);
-            if (Widgets::PillButton("GDR##convertTarget", !replayConvertTargetTTR, targetW, theme, anim)) {
-                replayConvertTargetTTR = false;
+            if (Widgets::PillButton("GDR##convertTarget", replayConvertTarget == ConversionTarget::GDR, targetW, theme, anim)) {
+                replayConvertTarget = ConversionTarget::GDR;
+            }
+            if (showTTR3Option) {
+                ImGui::SameLine(0, 10);
+                if (Widgets::PillButton("TTR3##convertTarget", replayConvertTarget == ConversionTarget::TTR3, targetW, theme, anim)) {
+                    replayConvertTarget = ConversionTarget::TTR3;
+                }
             }
 
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + listPadX);
@@ -2762,7 +2775,7 @@ void MenuInterface::drawReplayTab() {
             }
             if (convertClicked && canStartConversion) {
                 auto sourcePath = selectedForeign->path;
-                auto target = replayConvertTargetTTR ? toasty::conversion::ConversionTarget::TTR3 : toasty::conversion::ConversionTarget::GDR;
+                auto target = replayConvertTarget;
                 std::string requestedName = replayConvertNameBuffer;
                 std::string author = GJAccountManager::get() ? GJAccountManager::get()->m_username : "";
                 auto outputDirectory = getReplayDirectoryPath();
@@ -4849,6 +4862,11 @@ void MenuInterface::drawSettingsTab() {
     }
     ImGui::PopStyleColor(3);
     ImGui::PopStyleVar(2);
+
+    bool expTTR3Conversion = mod->getSavedValue<bool>("experimental_ttr3_conversion", false);
+    if (Widgets::ToggleSwitch("TTR3 Conversion Method [!] experimental", &expTTR3Conversion, theme, anim)) {
+        mod->setSavedValue("experimental_ttr3_conversion", expTTR3Conversion);
+    }
 
     ImGui::Dummy(ImVec2(0, 12));
     Widgets::SectionHeader("Credits", theme);
