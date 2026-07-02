@@ -14,6 +14,7 @@ enum class KeybindAction {
     MenuToggle,
     FrameAdvance,
     ReplayToggle,
+    RecordToggle,
     Noclip,
     SafeMode,
     Trajectory,
@@ -39,6 +40,7 @@ static constexpr KeybindEntry dispatchTable[] = {
     { &KeybindSet::menu,           KeybindAction::MenuToggle,     false, false },
     { &KeybindSet::frameAdvance,   KeybindAction::FrameAdvance,   true,  false },
     { &KeybindSet::replayToggle,   KeybindAction::ReplayToggle,   false, false },
+    { &KeybindSet::recordToggle,   KeybindAction::RecordToggle,   true,  false },
     { &KeybindSet::noclip,         KeybindAction::Noclip,         false, false },
     { &KeybindSet::safeMode,       KeybindAction::SafeMode,       false, false },
     { &KeybindSet::trajectory,     KeybindAction::Trajectory,     false, false },
@@ -88,6 +90,30 @@ static bool runAction(KeybindAction action, ReplayEngine* engine, MenuInterface*
                 engine->haltExecution();
             else if (engine->hasMacroInputs())
                 engine->requestExecutionStart();
+            return true;
+
+        case KeybindAction::RecordToggle:
+            if (engine->engineMode != MODE_CAPTURE) {
+                auto startCapture = [engine, pl]() {
+                    bool previousTTRMode = engine->ttrMode;
+                    engine->applyRecordingFormatSelection();
+                    if (!engine->beginCapture(pl->m_level)) {
+                        engine->ttrMode = previousTTRMode;
+                    }
+                };
+                if (Autoclicker::get()->enabled && Autoclicker::get()->isTimedMode()) {
+                    startCapture();
+                } else {
+                    engine->runWithUnsavedMacroGuard(std::move(startCapture));
+                }
+            } else {
+                auto stopCapture = [engine, ui]() {
+                    engine->discardActiveMacro();
+                    engine->engineMode = MODE_DISABLED;
+                    ui->macroNameReady = false;
+                };
+                engine->runWithUnsavedMacroGuard(std::move(stopCapture));
+            }
             return true;
 
         case KeybindAction::Noclip:

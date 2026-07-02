@@ -96,6 +96,7 @@ struct KeybindSet {
     int frameAdvance = 0x56;
     int frameStep = 0x43;
     int replayToggle = 0;
+    int recordToggle = 0;
     int noclip = 0;
     int safeMode = 0;
     int trajectory = 0;

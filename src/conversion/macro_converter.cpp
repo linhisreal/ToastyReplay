@@ -409,7 +409,10 @@ static void addInput(
     bool pressed,
     bool swift = false
 ) {
-    if (!isFiniteFps(replay.fps)) replay.fps = 240.0;
+    if (!isFiniteFps(replay.fps)) {
+        replay.fps = 240.0;
+        replay.fpsFellBack = true;
+    }
     if (!std::isfinite(time) || time < 0.0) {
         time = std::isfinite(sourceFrame) && sourceFrame >= 0.0 ? sourceFrame / replay.fps : 0.0;
     }
@@ -558,7 +561,7 @@ static void finishImport(ImportedReplay& replay) {
         return;
     }
 
-    if (!isFiniteFps(replay.fps)) {
+    if (replay.fpsFellBack || !isFiniteFps(replay.fps)) {
         replay.warnings.push_back("Invalid source FPS; using 240 TPS.");
         replay.fps = 240.0;
     }
@@ -1108,6 +1111,10 @@ static uint32_t readLEB128(ByteReader& reader) {
     throw FormatError("unexpected end of LEB128");
 }
 
+static double tcmFrameToImportFrame(uint32_t tcmFrame) {
+    return tcmFrame >= 1 ? static_cast<double>(tcmFrame - 1) : 0.0;
+}
+
 static ImportedReplay parseTCBot(std::vector<uint8_t> const& data) {
     if (data.size() < 16 + 0x40) throw FormatError("TCM file too small");
     if (std::memcmp(data.data(), kTCMHeader, 16) != 0) throw FormatError("invalid TCM header");
@@ -1116,13 +1123,21 @@ static ImportedReplay parseTCBot(std::vector<uint8_t> const& data) {
     reader.skip(16);
 
     uint8_t version = reader.u8();
-    reader.skip(3);
-    float tps = reader.f32le();
+    reader.skip(1);
+    uint8_t headerBits = reader.u8();
+    reader.skip(1);
+    float rateField = reader.f32le();
     reader.skip(0x40 - 8);
+
+    bool rateFieldIsTps = version != 2 || (headerBits & 0x02) != 0;
 
     ImportedReplay replay;
     replay.format = ReplayFormat::TCBot;
-    replay.fps = static_cast<double>(tps);
+    if (rateFieldIsTps) {
+        replay.fps = static_cast<double>(rateField);
+    } else {
+        replay.fps = isFiniteFps(rateField) && rateField != 0.0f ? 1.0 / static_cast<double>(rateField) : 240.0;
+    }
 
     if (version == 1) {
         uint32_t count = readLEB128(reader);
@@ -1131,11 +1146,19 @@ static ImportedReplay parseTCBot(std::vector<uint8_t> const& data) {
             uint32_t frame = readLEB128(reader);
             uint8_t inputByte = reader.u8();
             uint8_t inputType = inputByte & 0x07;
-            if (inputType >= 3) continue;
+            if (inputType >= 3) {
+                // Restart/RestartFull/Death marker: the level reset in-game, so the
+                // frame counter and this attempt's inputs restart from here. Only the
+                // final (last) attempt is a real clear, so drop everything before it.
+                replay.inputs.clear();
+                replay.duration = 0.0;
+                continue;
+            }
             bool pressed = (inputByte & 0x80) != 0;
             bool player2 = (inputByte & 0x40) != 0;
             int button = static_cast<int>(inputType) + 1;
-            addInput(replay, static_cast<double>(frame) / replay.fps, frame, button, player2, pressed);
+            double importFrame = tcmFrameToImportFrame(frame);
+            addInput(replay, importFrame / replay.fps, importFrame, button, player2, pressed);
         }
     } else if (version == 2) {
         uint32_t currentFrame = readLEB128(reader);
@@ -1153,9 +1176,10 @@ static ImportedReplay parseTCBot(std::vector<uint8_t> const& data) {
                 bool player2 = (byte & 0x08) != 0;
                 bool swift = (byte & 0x10) != 0;
                 int button = static_cast<int>(inputData);
-                addInput(replay, static_cast<double>(currentFrame) / replay.fps, currentFrame, button, player2, pressed);
+                double importFrame = tcmFrameToImportFrame(currentFrame);
+                addInput(replay, importFrame / replay.fps, importFrame, button, player2, pressed);
                 if (swift) {
-                    addInput(replay, static_cast<double>(currentFrame) / replay.fps, currentFrame, button, player2, !pressed);
+                    addInput(replay, importFrame / replay.fps, importFrame, button, player2, !pressed);
                 }
             } else {
                 uint8_t customType = (byte >> 2) & 0x03;
@@ -1172,6 +1196,8 @@ static ImportedReplay parseTCBot(std::vector<uint8_t> const& data) {
                         reader.skip(8);
                     }
                     currentFrame = 0;
+                    replay.inputs.clear();
+                    replay.duration = 0.0;
                 }
             }
 
@@ -1237,7 +1263,20 @@ static void readSilicatePackedInput(ImportedReplay& replay, ImportTimeline& time
     bool player2 = (packed & 0b1000) != 0;
     bool pressed = (packed & 0b0001) != 0;
     int button = static_cast<int>((packed & 0b0110) >> 1);
+    if (button == 0) return;
     addSilicatePlayerInput(replay, timeline, frame, button, player2, pressed);
+}
+
+static void resetSilicateAttempt(
+    ImportedReplay& replay,
+    ImportTimeline& timeline,
+    uint64_t currentFrame,
+    uint64_t& frameOrigin
+) {
+    replay.inputs.clear();
+    replay.tpsEvents.clear();
+    frameOrigin = currentFrame;
+    timeline = ImportTimeline(replay.fps);
 }
 
 static void readSilicateV2Input(
@@ -1245,6 +1284,7 @@ static void readSilicateV2Input(
     ImportedReplay& replay,
     ImportTimeline& timeline,
     uint64_t& currentFrame,
+    uint64_t& frameOrigin,
     size_t byteSize
 ) {
     uint64_t state = readLEBytes(reader, byteSize);
@@ -1254,10 +1294,12 @@ static void readSilicateV2Input(
     if (button >= 1 && button <= 3) {
         bool pressed = (state & 1) != 0;
         bool player2 = (state & 2) != 0;
-        addSilicatePlayerInput(replay, timeline, currentFrame, button, player2, pressed);
+        addSilicatePlayerInput(replay, timeline, currentFrame - frameOrigin, button, player2, pressed);
+    } else if (button >= 4 && button <= 6) {
+        resetSilicateAttempt(replay, timeline, currentFrame, frameOrigin);
     } else if (button == 7) {
         double tps = reader.f64le();
-        timeline.changeFps(replay, static_cast<double>(currentFrame), tps);
+        timeline.changeFps(replay, static_cast<double>(currentFrame - frameOrigin), tps);
     }
 }
 
@@ -1285,17 +1327,18 @@ static void addSilicate3PlayerInput(
     ImportedReplay& replay,
     ImportTimeline& timeline,
     uint64_t& currentFrame,
+    uint64_t frameOrigin,
     Silicate3PlayerInput const& input,
     uint64_t& actionCount
 ) {
     currentFrame += input.delta;
     if (input.swift) {
-        addSilicatePlayerInput(replay, timeline, currentFrame, 1, input.player2, true, true);
-        addSilicatePlayerInput(replay, timeline, currentFrame, 1, input.player2, false, true);
+        addSilicatePlayerInput(replay, timeline, currentFrame - frameOrigin, 1, input.player2, true, true);
+        addSilicatePlayerInput(replay, timeline, currentFrame - frameOrigin, 1, input.player2, false, true);
         actionCount += 2;
         return;
     }
-    addSilicatePlayerInput(replay, timeline, currentFrame, input.button, input.player2, input.pressed);
+    addSilicatePlayerInput(replay, timeline, currentFrame - frameOrigin, input.button, input.player2, input.pressed);
     ++actionCount;
 }
 
@@ -1304,6 +1347,7 @@ static void readSilicate3Section(
     ImportedReplay& replay,
     ImportTimeline& timeline,
     uint64_t& currentFrame,
+    uint64_t& frameOrigin,
     uint64_t& actionsRead,
     uint64_t actionCount
 ) {
@@ -1314,7 +1358,7 @@ static void readSilicate3Section(
         uint64_t length = 1ull << ((header >> 8) & 0b1111);
         for (uint64_t i = 0; i < length && actionsRead < actionCount; ++i) {
             auto input = readSilicate3PlayerInput(reader, byteSize);
-            addSilicate3PlayerInput(replay, timeline, currentFrame, input, actionsRead);
+            addSilicate3PlayerInput(replay, timeline, currentFrame, frameOrigin, input, actionsRead);
         }
     } else if (sectionType == 1) {
         size_t byteSize = static_cast<size_t>(1u << ((header >> 12) & 0b11));
@@ -1329,7 +1373,7 @@ static void readSilicate3Section(
         for (uint64_t r = 0; r < repeats && actionsRead < actionCount; ++r) {
             for (auto const& input : inputs) {
                 if (actionsRead >= actionCount) break;
-                addSilicate3PlayerInput(replay, timeline, currentFrame, input, actionsRead);
+                addSilicate3PlayerInput(replay, timeline, currentFrame, frameOrigin, input, actionsRead);
             }
         }
     } else if (sectionType == 2) {
@@ -1339,9 +1383,10 @@ static void readSilicate3Section(
         currentFrame += delta;
         if (specialType == 3) {
             double tps = reader.f64le();
-            timeline.changeFps(replay, static_cast<double>(currentFrame), tps);
+            timeline.changeFps(replay, static_cast<double>(currentFrame - frameOrigin), tps);
         } else if (specialType <= 2) {
-            reader.u64le();
+            reader.u64le(); // seed override; not needed for playback import
+            resetSilicateAttempt(replay, timeline, currentFrame, frameOrigin);
         } else if (specialType == 4) {
         } else {
             throw FormatError("invalid Silicate 3 special section");
@@ -1389,11 +1434,12 @@ static ImportedReplay parseSilicate2(std::vector<uint8_t> const& data) {
     }
 
     uint64_t currentFrame = 0;
+    uint64_t frameOrigin = 0;
     uint64_t readCount = 0;
     for (auto const& blob : blobs) {
         for (uint64_t i = 0; i < blob.length; ++i) {
             if (readCount >= inputCount) throw FormatError("invalid Silicate 2 input table");
-            readSilicateV2Input(reader, replay, timeline, currentFrame, static_cast<size_t>(blob.byteSize));
+            readSilicateV2Input(reader, replay, timeline, currentFrame, frameOrigin, static_cast<size_t>(blob.byteSize));
             ++readCount;
         }
     }
@@ -1425,6 +1471,7 @@ static ImportedReplay parseSilicate3(std::vector<uint8_t> const& data) {
         if (reader.remaining() < 1) throw FormatError("invalid Silicate 3 footer");
         size_t atomEnd = data.size() - 1;
         uint64_t currentFrame = 0;
+        uint64_t frameOrigin = 0;
 
         while (reader.position() < atomEnd) {
             if (atomEnd - reader.position() < 12) throw FormatError("invalid Silicate 3 atom");
@@ -1433,9 +1480,10 @@ static ImportedReplay parseSilicate3(std::vector<uint8_t> const& data) {
             atomSize &= ~(0xFFull << 56);
             if (atomId == 1) {
                 uint64_t actionCount = reader.u64le();
+                if (actionCount > 5000000) throw FormatError("invalid Silicate 3 action count");
                 uint64_t actionsRead = 0;
                 while (actionsRead < actionCount && reader.position() < atomEnd) {
-                    readSilicate3Section(reader, replay, timeline, currentFrame, actionsRead, actionCount);
+                    readSilicate3Section(reader, replay, timeline, currentFrame, frameOrigin, actionsRead, actionCount);
                 }
                 if (actionsRead != actionCount) throw FormatError("invalid Silicate 3 action count");
             } else {

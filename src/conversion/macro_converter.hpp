@@ -104,6 +104,7 @@ struct ImportedReplay {
     std::string levelName;
     int32_t levelId = 0;
     double fps = 240.0;
+    bool fpsFellBack = false;
     double duration = 0.0;
     bool platformerMode = false;
     bool twoPlayerMode = false;

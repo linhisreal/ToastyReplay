@@ -730,6 +730,7 @@ static std::string checkKeybindConflict(int* target, int newKey, const KeybindSe
         {"Frame Advance", &keybinds.frameAdvance},
         {"Frame Step",    &keybinds.frameStep},
         {"Replay Toggle", &keybinds.replayToggle},
+        {"Record Toggle", &keybinds.recordToggle},
         {"Noclip",        &keybinds.noclip},
         {"Safe Mode",     &keybinds.safeMode},
         {"Trajectory",    &keybinds.trajectory},
@@ -2892,6 +2893,8 @@ void MenuInterface::drawReplayTab() {
     ImGui::Dummy(ImVec2(0, 12));
     Widgets::SectionHeader("Keybinds", theme);
     Widgets::KeybindButton("Toggle Playback", &keybinds.replayToggle, theme, anim);
+    ImGui::Dummy(ImVec2(0, 4));
+    Widgets::KeybindButton("Toggle Recording", &keybinds.recordToggle, theme, anim);
     ImGui::Dummy(ImVec2(0, 4));
     Widgets::KeybindButton("Menu Toggle", &keybinds.menu, theme, anim);
 }
@@ -5410,6 +5413,7 @@ void MenuInterface::saveSettings() {
     mod->setSavedValue("key_frame_advance", keybinds.frameAdvance);
     mod->setSavedValue("key_frame_step", keybinds.frameStep);
     mod->setSavedValue("key_replay_toggle", keybinds.replayToggle);
+    mod->setSavedValue("key_record_toggle", keybinds.recordToggle);
     mod->setSavedValue("key_noclip", keybinds.noclip);
     mod->setSavedValue("key_safe_mode", keybinds.safeMode);
     mod->setSavedValue("key_trajectory", keybinds.trajectory);
@@ -7124,6 +7128,7 @@ void MenuInterface::loadSettings() {
     keybinds.frameAdvance = mod->getSavedValue<int>("key_frame_advance", 0x56);
     keybinds.frameStep = mod->getSavedValue<int>("key_frame_step", 0x43);
     keybinds.replayToggle = mod->getSavedValue<int>("key_replay_toggle", 0);
+    keybinds.recordToggle = mod->getSavedValue<int>("key_record_toggle", 0);
     keybinds.noclip = mod->getSavedValue<int>("key_noclip", 0);
     keybinds.safeMode = mod->getSavedValue<int>("key_safe_mode", 0);
     keybinds.trajectory = mod->getSavedValue<int>("key_trajectory", 0);
