@@ -440,7 +440,6 @@ void saveRenderConfig(const RenderConfig& cfg) {
     mod->setSavedValue("exp_render_codec_family",       static_cast<int64_t>(cfg.codecFamily));
     mod->setSavedValue("exp_render_cinematic",          cfg.cinematicEnabled);
     mod->setSavedValue("exp_render_cinematic_letterbox", static_cast<double>(cfg.cinematicLetterbox));
-    mod->setSavedValue("exp_render_cinematic_smoothcam", cfg.cinematicSmoothCam);
     mod->setSavedValue("exp_render_cine_contrast",      static_cast<double>(cfg.cineContrast));
     mod->setSavedValue("exp_render_cine_saturation",    static_cast<double>(cfg.cineSaturation));
     mod->setSavedValue("exp_render_cine_temperature",   static_cast<double>(cfg.cineTemperature));
@@ -507,7 +506,6 @@ RenderConfig loadRenderConfig() {
 
     cfg.cinematicEnabled   = mod->getSavedValue<bool>("exp_render_cinematic", false);
     cfg.cinematicLetterbox = static_cast<float>(mod->getSavedValue<double>("exp_render_cinematic_letterbox", 0.0));
-    cfg.cinematicSmoothCam = mod->getSavedValue<bool>("exp_render_cinematic_smoothcam", true);
     cfg.cineContrast    = static_cast<float>(mod->getSavedValue<double>("exp_render_cine_contrast", 1.0));
     cfg.cineSaturation  = static_cast<float>(mod->getSavedValue<double>("exp_render_cine_saturation", 1.0));
     cfg.cineTemperature = static_cast<float>(mod->getSavedValue<double>("exp_render_cine_temperature", 0.0));

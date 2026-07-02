@@ -39,8 +39,11 @@ set(TOASTYREPLAY_SOURCES
     src/render/render_preset.cpp
     src/render/renderer.cpp
     src/render/watermark.cpp
+    src/render/colorspace.cpp
+    src/render/contrast_preview.cpp
     src/audio/clicksounds.cpp
     src/audio/playsound.cpp
+    src/audio/audio_monitor.cpp
     src/lang/localization.cpp
     src/online/online_client.cpp
 )

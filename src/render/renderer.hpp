@@ -2,6 +2,7 @@
 
 #include "ffmpeg_events.hpp"
 #include "render_config.hpp"
+#include "colorspace.hpp"
 
 #include <Geode/Geode.hpp>
 
@@ -9,6 +10,7 @@
 #include <deque>
 #include <filesystem>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -87,7 +89,7 @@ public:
     cocos2d::CCTexture2D* texture = nullptr;
 
     ~RenderTexture();
-    void begin(bool wantNv12, FrameCaptureService& frameCapture);
+    void begin(bool wantNv12, FrameCaptureService& frameCapture, float sharpenStrength = 0.f);
     void end();
     // reuseLastScene: skip the scene re-render and read back the existing FBO contents again,
     // used to emit duplicate output frames (output fps > sim tps) without redoing pl->visit().
@@ -100,21 +102,14 @@ private:
     int     m_pboCount      = kPboRingDepth;
     int     m_pboFrameCount = 0;
     size_t  m_pboSize       = 0;
-    // NV12 pass: [0] = Y plane (R8, w×h), [1] = UV plane (RG8, w/2×h/2)
-    GLuint  m_prog[2]     = {};
-    GLuint  m_planeFbo[2] = {};
-    GLuint  m_planeTex[2] = {};
-    // RGB/API supersample downscale target (output-sized), only created when SS is on
-    // and the NV12 path isn't (NV12 downscales for free inside runNv12Pass)
-    GLuint  m_dsFbo = 0;
-    GLuint  m_dsTex = 0;
+    std::unique_ptr<ICaptureColorspace> m_colorspace;
     // diagnostic: per-phase capture cost, to see where 4K time goes
     double  m_dbgVisitSec = 0.0;
     double  m_dbgMapSec   = 0.0;
     double  m_dbgCopySec  = 0.0;
     int     m_dbgFrames   = 0;
 
-    struct CopyJob { const uint8_t* src; int pboIndex; bool nv12; unsigned w, h; size_t size; };
+    struct CopyJob { const uint8_t* src; int pboIndex; bool alreadyFlipped; unsigned w, h; size_t size; };
     std::thread             m_copyThread;
     std::mutex              m_copyMutex;
     std::condition_variable m_copyCv;
@@ -125,9 +120,6 @@ private:
     bool                    m_pboMapped[kPboRingDepth]   = {};  // render thread only
     FrameCaptureService*    m_copyTarget    = nullptr;
 
-    bool initNv12Pass();
-    void destroyNv12Pass();
-    void runNv12Pass();
     void startCopyWorker(FrameCaptureService& frameCapture);
     void stopCopyWorker();
     void releasePbo(int idx);
@@ -159,12 +151,9 @@ public:
     bool hideLevelComplete = false;
 
     // cinematic mode (resolved from RenderConfig at start). Letterbox is the target
-    // W:H aspect ratio, 0 = off. Smooth-cam state is seeded on the first captured frame.
+    // W:H aspect ratio, 0 = off.
     bool  cinematicEnabled   = false;
     float cinematicLetterbox = 0.f;
-    bool  cinematicSmoothCam = false;
-    cocos2d::CCPoint m_smoothCamPos = { 0.f, 0.f };
-    bool  m_smoothCamPrimed = false;
     int finishFrame = 0;
     int levelStartFrame = 0;
     int cadenceLogFrames = 0;  // diagnostic: output frames emitted, for cadence logging

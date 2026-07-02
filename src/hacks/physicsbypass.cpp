@@ -422,8 +422,6 @@ void resetSimulationTimingState() {
     if (auto* engine = ReplayEngine::get()) {
         controller.resetSimulation(*engine);
         engine->clearQueuedSubstepState();
-        if (engine->renderer.recording)
-            engine->renderer.m_smoothCamPrimed = false;
     }
 }
 

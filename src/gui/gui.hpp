@@ -183,6 +183,11 @@ public:
     bool expConfigInit = false;
     bool expGpuProbed = false;
     bool expAdvancedOpen = false;
+    bool contrastPreviewActive = false;
+    bool contrastPreviewWasShown = false;
+    float contrastPreviewContrast = 1.f;
+    float contrastPreviewSaturation = 1.f;
+    float contrastPreviewTemperature = 0.f;
     bool expRendererRestartNotice = false;
     char expRenderNameBuf[256] = "";
     char expRenderFpsBuf[16] = "60";
@@ -283,6 +288,9 @@ private:
     void drawHacksTab();
     void drawRenderTab();
     void drawExpRenderTab();
+    void drawContrastPreviewPanel();
+    void enterContrastPreview();
+    void exitContrastPreview(bool save);
     void drawClicksTab();
     void drawSettingsTab();
     void loadRenderSettings();

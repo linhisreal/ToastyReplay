@@ -23,11 +23,12 @@ bool isCocos() {
 }
 
 void toggleMenu() {
+    auto* ui = MenuInterface::get();
+    if (ui->contrastPreviewActive) return;
     if (current() == MenuFrontend::Cocos) {
         TRMenuPopup::toggle();
         return;
     }
-    auto* ui = MenuInterface::get();
     if (ui->anim.closing) {
         ui->anim.closing = false;
         ui->anim.opening = true;

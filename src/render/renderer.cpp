@@ -2,6 +2,7 @@
 #include "lang/localization.hpp"
 #include "ToastyReplay.hpp"
 #include "audio/clicksounds.hpp"
+#include "audio/audio_monitor.hpp"
 #include "render/subprocess.hpp"
 #include "gui/gui.hpp"
 #include "hacks/physicsbypass.hpp"
@@ -35,9 +36,6 @@ static constexpr int kMobileMp4AudioChannels = 2;
 static constexpr int kMobileMp4AudioBitrateKbps = 192;
 static constexpr double kRenderAudioFadeDuration = 2.0;
 static constexpr double kRenderAudioFadeOutLead = 3.5;
-
-static constexpr double kCinematicSmoothTau        = 0.05;  // seconds (fps-independent lag)
-static constexpr float  kCinematicSmoothMaxLagFrac = 0.10f; // max drift, fraction of screen
 
 static int64_t parseBitrateToBps(const std::string& s) {
     int64_t num = 0;
@@ -467,7 +465,6 @@ static std::string extractAudioFilterArg(std::string& args) {
                 value = args.substr(valStart, valEnd - valStart);
             }
             args.erase(pos, valEnd - pos);
-            // collapse any whitespace the erase left behind
             while (!args.empty() && std::isspace(static_cast<unsigned char>(args.front()))) args.erase(args.begin());
             while (!args.empty() && std::isspace(static_cast<unsigned char>(args.back())))  args.pop_back();
             return value;
@@ -812,194 +809,7 @@ static void copyFlippedRows(uint8_t* dst, const uint8_t* src, unsigned width, un
                     src + static_cast<size_t>(r) * rowBytes, rowBytes);
 }
 
-#ifdef GEODE_IS_WINDOWS
-// fullscreen pass converting the captured RGB frame to NV12 planes on the GPU.
-// The V flip is folded into the texture coordinate so readback rows come out
-// top-down, and the matrix is BT.709 limited range applied to the gamma-encoded
-// values, which is exactly what video YCbCr expects
-static const char* kNv12VertSrc = R"(
-attribute vec2 aPos;
-varying vec2 vUV;
-void main() {
-    gl_Position = vec4(aPos, 0.0, 1.0);
-    vUV = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
-}
-)";
-
-static const char* kYPlaneFragSrc = R"(
-uniform sampler2D tex;
-varying vec2 vUV;
-void main() {
-    vec3 c = texture2D(tex, vUV).rgb;
-    float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    gl_FragColor = vec4(vec3(0.0627451 + 0.8588235 * y), 1.0);
-}
-)";
-
-// rendered at half resolution, bilinear sampling at the texel corners makes
-// each fragment the exact 2x2 average the 4:2:0 chroma plane needs
-static const char* kUVPlaneFragSrc = R"(
-uniform sampler2D tex;
-varying vec2 vUV;
-void main() {
-    vec3 c = texture2D(tex, vUV).rgb;
-    float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    float u = 0.5019608 + 0.4733945 * (c.b - y);
-    float v = 0.5019608 + 0.5578170 * (c.r - y);
-    gl_FragColor = vec4(u, v, 0.0, 1.0);
-}
-)";
-
-static GLuint compileNv12Shader(GLenum type, const char* src) {
-    GLuint sh = glCreateShader(type);
-    glShaderSource(sh, 1, &src, nullptr);
-    glCompileShader(sh);
-    GLint ok = 0;
-    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char buf[512] = {};
-        glGetShaderInfoLog(sh, sizeof(buf), nullptr, buf);
-        log::warn("NV12 shader compile failed: {}", buf);
-        glDeleteShader(sh);
-        return 0;
-    }
-    return sh;
-}
-
-static GLuint linkNv12Program(const char* fragSrc) {
-    GLuint vs = compileNv12Shader(GL_VERTEX_SHADER, kNv12VertSrc);
-    GLuint fs = compileNv12Shader(GL_FRAGMENT_SHADER, fragSrc);
-    if (!vs || !fs) {
-        if (vs) glDeleteShader(vs);
-        if (fs) glDeleteShader(fs);
-        return 0;
-    }
-    GLuint prog = glCreateProgram();
-    glAttachShader(prog, vs);
-    glAttachShader(prog, fs);
-    glBindAttribLocation(prog, 0, "aPos");
-    glLinkProgram(prog);
-    glDeleteShader(vs);
-    glDeleteShader(fs);
-    GLint ok = 0;
-    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char buf[512] = {};
-        glGetProgramInfoLog(prog, sizeof(buf), nullptr, buf);
-        log::warn("NV12 program link failed: {}", buf);
-        glDeleteProgram(prog);
-        return 0;
-    }
-    return prog;
-}
-#endif
-
-bool RenderTexture::initNv12Pass() {
-#ifdef GEODE_IS_WINDOWS
-    if (!glBindVertexArray || width < 2 || height < 2) return false;
-    while (glGetError() != GL_NO_ERROR) {}
-
-    m_prog[0] = linkNv12Program(kYPlaneFragSrc);
-    m_prog[1] = linkNv12Program(kUVPlaneFragSrc);
-    if (!m_prog[0] || !m_prog[1]) { destroyNv12Pass(); return false; }
-
-    GLint prevProg = 0;
-    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
-    for (GLuint prog : m_prog) {
-        glUseProgram(prog);
-        glUniform1i(glGetUniformLocation(prog, "tex"), 0);
-    }
-    glUseProgram(static_cast<GLuint>(prevProg));
-
-    const GLint    internalFmt[2] = { GL_R8, GL_RG8 };
-    const GLenum   fmt[2]         = { GL_RED, GL_RG };
-    const unsigned planeW[2]      = { width, width / 2 };
-    const unsigned planeH[2]      = { height, height / 2 };
-    glGenTextures(2, m_planeTex);
-    glGenFramebuffers(2, m_planeFbo);
-    for (int p = 0; p < 2; ++p) {
-        glBindTexture(GL_TEXTURE_2D, m_planeTex[p]);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexImage2D(GL_TEXTURE_2D, 0, internalFmt[p], planeW[p], planeH[p], 0,
-                     fmt[p], GL_UNSIGNED_BYTE, nullptr);
-        glBindFramebuffer(GL_FRAMEBUFFER, m_planeFbo[p]);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_planeTex[p], 0);
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            glBindTexture(GL_TEXTURE_2D, 0);
-            destroyNv12Pass();
-            return false;
-        }
-    }
-    glBindTexture(GL_TEXTURE_2D, 0);
-    if (glGetError() != GL_NO_ERROR) { destroyNv12Pass(); return false; }
-    return true;
-#else
-    return false;
-#endif
-}
-
-void RenderTexture::destroyNv12Pass() {
-#ifdef GEODE_IS_WINDOWS
-    for (GLuint& p : m_prog)     { if (p) glDeleteProgram(p); p = 0; }
-    for (GLuint& f : m_planeFbo) { if (f) glDeleteFramebuffers(1, &f); f = 0; }
-    for (GLuint& t : m_planeTex) { if (t) glDeleteTextures(1, &t); t = 0; }
-#endif
-}
-
-void RenderTexture::runNv12Pass() {
-#ifdef GEODE_IS_WINDOWS
-    GLint prevProg = 0, prevArrayBuf = 0, prevActiveTex = 0, prevTex0 = 0, prevVao = 0;
-    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
-    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrayBuf);
-    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
-    glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex0);
-    GLboolean blendOn   = glIsEnabled(GL_BLEND);
-    GLboolean scissorOn = glIsEnabled(GL_SCISSOR_TEST);
-    GLboolean depthOn   = glIsEnabled(GL_DEPTH_TEST);
-    GLint attrib0On = 0;
-    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &attrib0On);
-
-    if (prevVao) glBindVertexArray(0);
-    glDisable(GL_BLEND);
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_DEPTH_TEST);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindTexture(GL_TEXTURE_2D, texture->getName());
-    if (!attrib0On) glEnableVertexAttribArray(0);
-
-    static const GLfloat kFullscreenTri[] = { -1.f, -1.f, 3.f, -1.f, -1.f, 3.f };
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, kFullscreenTri);
-    for (int p = 0; p < 2; ++p) {
-        glUseProgram(m_prog[p]);
-        glBindFramebuffer(GL_FRAMEBUFFER, m_planeFbo[p]);
-        glViewport(0, 0, p ? width / 2 : width, p ? height / 2 : height);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-    }
-
-    if (!attrib0On) glDisableVertexAttribArray(0);
-    glUseProgram(static_cast<GLuint>(prevProg));
-    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevArrayBuf));
-    if (prevVao) glBindVertexArray(static_cast<GLuint>(prevVao));
-    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex0));
-    glActiveTexture(static_cast<GLenum>(prevActiveTex));
-    if (blendOn)   glEnable(GL_BLEND);
-    if (scissorOn) glEnable(GL_SCISSOR_TEST);
-    if (depthOn)   glEnable(GL_DEPTH_TEST);
-
-    // We drove GL directly above, cocos still believes its own cached program,
-    // texture, blend and attrib bindings are current. Drop that cache so the
-    // next onscreen draw re-establishes them instead of rendering with stale
-    // state (otherwise the live scene desaturates mid-render)
-    ccGLInvalidateStateCache();
-#endif
-}
-
-void RenderTexture::begin(bool wantNv12, FrameCaptureService& frameCapture) {
+void RenderTexture::begin(bool wantNv12, FrameCaptureService& frameCapture, float sharpenStrength) {
 #ifdef GEODE_IS_WINDOWS
     end();
 
@@ -1030,9 +840,25 @@ void RenderTexture::begin(bool wantNv12, FrameCaptureService& frameCapture) {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture->getName(), 0);
 
-    nv12 = wantNv12 && initNv12Pass();
-    if (wantNv12 && !nv12)
-        log::warn("GPU NV12 capture unavailable, falling back to rgb24");
+    nv12 = false;
+    if (wantNv12) {
+        auto nv12cs = std::make_unique<Nv12Colorspace>();
+        if (nv12cs->init(width, height, sceneWidth, sceneHeight, fbo, sharpenStrength)) {
+            m_colorspace = std::move(nv12cs);
+            nv12 = true;
+        } else {
+            log::warn("GPU NV12 capture unavailable, falling back to rgb24");
+        }
+    }
+    if (!nv12) {
+        auto rgbcs = std::make_unique<Rgb24Colorspace>();
+        if (!rgbcs->init(width, height, sceneWidth, sceneHeight, fbo, sharpenStrength) && sceneWidth > width) {
+            sceneWidth = width;
+            sceneHeight = height;
+        }
+        m_colorspace = std::move(rgbcs);
+    }
+
     if (nv12) {
         // linear filtering: exact texel values for the Y pass (samples land on
         // texel centers), 2x2 averages for the half-res UV pass
@@ -1042,28 +868,10 @@ void RenderTexture::begin(bool wantNv12, FrameCaptureService& frameCapture) {
         glBindTexture(GL_TEXTURE_2D, 0);
     }
 
-    if (!nv12 && sceneWidth > width) {
-        glGenTextures(1, &m_dsTex);
-        glBindTexture(GL_TEXTURE_2D, m_dsTex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, width, height, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glGenFramebuffers(1, &m_dsFbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, m_dsFbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_dsTex, 0);
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            log::warn("SS downscale FBO incomplete; disabling supersampling for this render");
-            glDeleteFramebuffers(1, &m_dsFbo); m_dsFbo = 0;
-            glDeleteTextures(1, &m_dsTex);     m_dsTex = 0;
-            sceneWidth = width; sceneHeight = height;
-        }
-    }
-
     glBindRenderbuffer(GL_RENDERBUFFER, old_rbo);
     glBindFramebuffer(GL_FRAMEBUFFER, old_fbo);
 
-    m_pboSize       = static_cast<size_t>(width) * static_cast<size_t>(height) * (nv12 ? 3 : 6) / 2;
+    m_pboSize       = m_colorspace->bytesPerFrame(width, height);
     m_pboCount      = kPboRingDepth;
     m_pboFrameCount = 0;
     m_dbgVisitSec = m_dbgMapSec = m_dbgCopySec = 0.0;
@@ -1098,7 +906,7 @@ void RenderTexture::startCopyWorker(FrameCaptureService& frameCapture) {
                 auto frame = m_copyTarget->acquireBuffer();
                 auto copyStart = std::chrono::steady_clock::now();
                 if (!frame.empty()) {
-                    if (job.nv12)
+                    if (job.alreadyFlipped)
                         std::memcpy(frame.data(), job.src, job.size);
                     else
                         copyFlippedRows(frame.data(), job.src, job.w, job.h);
@@ -1146,8 +954,7 @@ void RenderTexture::releasePbo(int idx) {
     if (!m_pboMapped[idx]) return;
     {
         std::unique_lock<std::mutex> lk(m_copyMutex);
-        while (!m_copyCv.wait_for(lk, std::chrono::milliseconds(30),
-                                   [this, idx] { return !m_pboCopyBusy[idx]; })) {
+        while (!m_copyCv.wait_for(lk, std::chrono::milliseconds(30), [this, idx] { return !m_pboCopyBusy[idx]; })) {
             lk.unlock();
             cocos2d::CCEGLView::get()->pollEvents();
             lk.lock();
@@ -1175,9 +982,10 @@ void RenderTexture::end() {
         for (int i = 0; i < m_pboCount; ++i) m_pbos[i] = 0;
     }
     m_pboFrameCount = 0;
-    destroyNv12Pass();
-    if (m_dsFbo) { glDeleteFramebuffers(1, &m_dsFbo); m_dsFbo = 0; }
-    if (m_dsTex) { glDeleteTextures(1, &m_dsTex);     m_dsTex = 0; }
+    if (m_colorspace) {
+        m_colorspace->destroy();
+        m_colorspace.reset();
+    }
     if (fbo) {
         glDeleteFramebuffers(1, &fbo);
         fbo = 0;
@@ -1195,9 +1003,6 @@ void RenderTexture::capture(FrameCaptureService& frameCapture, cocos2d::CCNode* 
     if (!pl || !fbo) return;
 
 #ifdef GEODE_IS_WINDOWS
-    const bool ssDownscale = m_dsFbo != 0;
-    const GLuint rgbReadFbo = ssDownscale ? m_dsFbo : fbo;
-
     glViewport(0, 0, sceneWidth, sceneHeight);
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &old_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -1229,17 +1034,8 @@ void RenderTexture::capture(FrameCaptureService& frameCapture, cocos2d::CCNode* 
 
         if (overlay) overlay->visit();
 
-        if (nv12) {
-            runNv12Pass();
-        } else if (ssDownscale) {
-            // GPU bilinear downscale of the SS scene into the output-sized RGB target
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_dsFbo);
-            glBlitFramebuffer(0, 0, static_cast<GLint>(sceneWidth), static_cast<GLint>(sceneHeight),
-                              0, 0, static_cast<GLint>(width), static_cast<GLint>(height),
-                              GL_COLOR_BUFFER_BIT, GL_LINEAR);
-            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        }
+        m_colorspace->convert(texture->getName(), fbo, sceneWidth, sceneHeight);
+
         m_dbgVisitSec += std::chrono::duration<double>(std::chrono::steady_clock::now() - visitStart).count();
         ++m_dbgFrames;
     }
@@ -1250,16 +1046,7 @@ void RenderTexture::capture(FrameCaptureService& frameCapture, cocos2d::CCNode* 
         int writeIdx = m_pboFrameCount % m_pboCount;
         releasePbo(writeIdx);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, m_pbos[writeIdx]);
-        if (nv12) {
-            glBindFramebuffer(GL_FRAMEBUFFER, m_planeFbo[0]);
-            glReadPixels(0, 0, width, height, GL_RED, GL_UNSIGNED_BYTE, nullptr);
-            glBindFramebuffer(GL_FRAMEBUFFER, m_planeFbo[1]);
-            glReadPixels(0, 0, width / 2, height / 2, GL_RG, GL_UNSIGNED_BYTE,
-                reinterpret_cast<void*>(static_cast<size_t>(width) * height));
-        } else {
-            if (ssDownscale) glBindFramebuffer(GL_FRAMEBUFFER, rgbReadFbo);
-            glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
-        }
+        m_colorspace->readPixels(width, height, nullptr);
 
         // map the buffer written ring-depth-1 frames ago, its DMA is long done
         if (m_pboFrameCount >= m_pboCount - 1) {
@@ -1272,15 +1059,8 @@ void RenderTexture::capture(FrameCaptureService& frameCapture, cocos2d::CCNode* 
     } else {
         auto frame = frameCapture.acquireBuffer();
         if (!frame.empty()) {
-            if (nv12) {
-                glBindFramebuffer(GL_FRAMEBUFFER, m_planeFbo[0]);
-                glReadPixels(0, 0, width, height, GL_RED, GL_UNSIGNED_BYTE, frame.data());
-                glBindFramebuffer(GL_FRAMEBUFFER, m_planeFbo[1]);
-                glReadPixels(0, 0, width / 2, height / 2, GL_RG, GL_UNSIGNED_BYTE,
-                    frame.data() + static_cast<size_t>(width) * height);
-            } else {
-                if (ssDownscale) glBindFramebuffer(GL_FRAMEBUFFER, rgbReadFbo);
-                glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, frame.data());
+            m_colorspace->readPixels(width, height, frame.data());
+            if (!m_colorspace->handlesFlip()) {
                 size_t rowBytes = static_cast<size_t>(width) * 3;
                 std::vector<uint8_t> tmp(rowBytes);
                 for (unsigned r = 0; r < height / 2; ++r) {
@@ -1314,7 +1094,7 @@ void RenderTexture::submitPbo(int pboIndex, FrameCaptureService& frameCapture, c
             std::lock_guard<std::mutex> lk(m_copyMutex);
             m_pboCopyBusy[pboIndex] = true;
             ++m_copyInFlight;
-            m_copyJobs.push_back({ static_cast<const uint8_t*>(ptr), pboIndex, nv12, width, height, m_pboSize });
+            m_copyJobs.push_back({ static_cast<const uint8_t*>(ptr), pboIndex, m_colorspace->handlesFlip(), width, height, m_pboSize });
         }
         m_pboMapped[pboIndex] = true;
         m_copyCv.notify_all();
@@ -1323,7 +1103,7 @@ void RenderTexture::submitPbo(int pboIndex, FrameCaptureService& frameCapture, c
     auto frame = frameCapture.acquireBuffer();
     if (!frame.empty()) {
         auto copyStart = std::chrono::steady_clock::now();
-        if (nv12)
+        if (m_colorspace->handlesFlip())
             std::memcpy(frame.data(), ptr, m_pboSize);
         else
             copyFlippedRows(frame.data(), static_cast<const uint8_t*>(ptr), width, height);
@@ -1375,31 +1155,6 @@ void Renderer::captureFrame(bool reuseLastScene) {
         return;
     }
 
-    PlayLayer* pl = PlayLayer::get();
-    bool cine = cinematicEnabled && pl && !reuseLastScene;
-
-    CCNode* objLayer = (cine && cinematicSmoothCam && pl->m_objectLayer)
-        ? static_cast<CCNode*>(pl->m_objectLayer) : nullptr;
-    CCPoint realCamPos;
-    if (objLayer) {
-        realCamPos = objLayer->getPosition();
-        if (!m_smoothCamPrimed) {
-            m_smoothCamPos = realCamPos;
-            m_smoothCamPrimed = true;
-        } else {
-            double dt = fps > 0 ? 1.0 / static_cast<double>(fps) : 1.0 / 60.0;
-            float alpha = static_cast<float>(1.0 - std::exp(-dt / kCinematicSmoothTau));
-            m_smoothCamPos = m_smoothCamPos + (realCamPos - m_smoothCamPos) * alpha;
-
-            cocos2d::CCSize win = CCDirector::sharedDirector()->getWinSize();
-            float maxLagX = win.width  * kCinematicSmoothMaxLagFrac;
-            float maxLagY = win.height * kCinematicSmoothMaxLagFrac;
-            m_smoothCamPos.x = std::clamp(m_smoothCamPos.x, realCamPos.x - maxLagX, realCamPos.x + maxLagX);
-            m_smoothCamPos.y = std::clamp(m_smoothCamPos.y, realCamPos.y - maxLagY, realCamPos.y + maxLagY);
-        }
-        objLayer->setPosition(m_smoothCamPos);
-    }
-
     renderTex.letterboxBarPx = 0;
     if (cinematicEnabled && cinematicLetterbox > 0.f && height > 0) {
         float frameAspect = static_cast<float>(width) / static_cast<float>(height);
@@ -1411,8 +1166,6 @@ void Renderer::captureFrame(bool reuseLastScene) {
     }
 
     renderTex.capture(frameCapture, watermarkLabel, reuseLastScene);
-
-    if (objLayer) objLayer->setPosition(realCamPos);
 }
 
 void RenderTexture::flushPbo(FrameCaptureService& frameCapture) {
@@ -1676,8 +1429,6 @@ void Renderer::start(const RenderConfig& config) {
 
     cinematicEnabled   = config.cinematicEnabled;
     cinematicLetterbox = config.cinematicEnabled ? config.cinematicLetterbox : 0.f;
-    cinematicSmoothCam = config.cinematicEnabled && config.cinematicSmoothCam;
-    m_smoothCamPrimed  = false;
 
     bool familyNeedsExe = config.codecFamily == RenderCodecFamily::AV1
                        || config.codecFamily == RenderCodecFamily::VP8
@@ -1789,9 +1540,8 @@ void Renderer::start() {
     if (!m_resolvedParams.has_value()) {
         // classic render tab has no cinematic options; make sure a prior experimental
         // cinematic render doesn't leak its settings into this one
-        cinematicEnabled = cinematicSmoothCam = false;
+        cinematicEnabled = false;
         cinematicLetterbox = 0.f;
-        m_smoothCamPrimed = false;
 
         fps    = static_cast<unsigned>(mod->getSavedValue<int64_t>("render_fps", 60));
         codec  = mod->getSavedValue<std::string>("render_codec", "");
@@ -1914,6 +1664,7 @@ void Renderer::start() {
 
     dontRender = true;
     recording = true;
+    AudioMonitor::get()->attach();
     engine->syncFrameStepAudio(fmod);
     levelFinished = false;
     timeAfter = 0.f;
@@ -1932,13 +1683,15 @@ void Renderer::start() {
     bool wantNv12 = m_resolvedParams.has_value() && !usingApi
         && m_resolvedParams->codec.find("rgb") == std::string::npos
         && !m_resolvedParams->tenBit;
-    renderTex.begin(wantNv12, frameCapture);
+    float sharpenStrength = m_resolvedParams.has_value()
+        ? static_cast<float>(m_resolvedParams->sharpen) / 100.f : 0.f;
+    renderTex.begin(wantNv12, frameCapture, sharpenStrength);
     // Memory-bounded queue depth: cap the queued frame bytes instead of the frame count,
     // so a 4K render doesn't balloon the pool (10 RGB frames at 4K is ~248 MB). The pool
     // holds depth+2 buffers; low resolutions still get the full depth essentially for free,
     // while at 4K the encoder is the bottleneck so a shallower queue costs no throughput.
     bool heavyCpuFilterChain = m_resolvedParams.has_value()
-        && (m_resolvedParams->tenBit || m_resolvedParams->sharpen > 0 || !m_resolvedParams->gradeFilter.empty());
+        && (m_resolvedParams->tenBit || !m_resolvedParams->gradeFilter.empty() || m_resolvedParams->sharpen > 0);
     size_t bytesPerFrame = static_cast<size_t>(width) * static_cast<size_t>(height)
         * (renderTex.nv12 ? 3 : 6) / 2;
     size_t frameQueueBudget = (heavyCpuFilterChain ? 512ull : 96ull) * 1024 * 1024;
@@ -2324,14 +2077,9 @@ void Renderer::runEncodeLoopBody(std::filesystem::path songFile, float songOffse
                     if (!rp.videoArgs.empty()) filterChain = rp.videoArgs;
                     if (!rp.colorTags.empty()) colorTags = rp.colorTags + " ";
                 }
-                // cinematic color grade, then CAS sharpen finisher (one -vf filter pass)
                 if (!rp.gradeFilter.empty())
                     filterChain = filterChain.empty() ? rp.gradeFilter
                                                       : filterChain + "," + rp.gradeFilter;
-                if (rp.sharpen > 0) {
-                    std::string cas = fmt::format("cas=strength={:.2f}", rp.sharpen / 100.0);
-                    filterChain = filterChain.empty() ? cas : filterChain + "," + cas;
-                }
                 std::string vfArg = filterChain.empty() ? "" : fmt::format("-vf \"{}\" ", filterChain);
                 command = fmt::format(
                     "\"{}\" -y -f rawvideo -pix_fmt {} -s {}x{} -r {} -thread_queue_size 512 -i - -c:v {} {} {} {}{}-an -r {} \"{}\"",
@@ -2973,6 +2721,7 @@ void Renderer::stop(int frame) {
     finishFrame = getCurrentFrame();
     renderTex.flushPbo(frameCapture);
     recording = false;
+    AudioMonitor::get()->detach();
     frameCapture.notifyStop();
     timeAfter = 0.f;
 

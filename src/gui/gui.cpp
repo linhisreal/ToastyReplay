@@ -4,6 +4,8 @@
 #include "lang/localization.hpp"
 #include "ToastyReplay.hpp"
 #include "audio/clicksounds.hpp"
+#include "audio/audio_monitor.hpp"
+#include "render/contrast_preview.hpp"
 #include "hacks/autoclicker.hpp"
 #include "online/online_client.hpp"
 #include "render/watermark_bridge.hpp"
@@ -3562,6 +3564,16 @@ void MenuInterface::drawRenderDisplaySection() {
     if (isExp) {
         auto* engine = ReplayEngine::get();
         bool rendering = engine->renderer.recording;
+
+        if (rendering) {
+            auto* monitor = AudioMonitor::get();
+            float peak = std::max(monitor->peakLeft(), monitor->peakRight());
+            imguiTextTr("Audio Level");
+            ImGui::SameLine(ImGui::GetContentRegionAvail().x * 0.45f);
+            ImGui::SetNextItemWidth(-1);
+            ImGui::ProgressBar(std::clamp(peak, 0.f, 1.f), ImVec2(-1, 0), "");
+        }
+
         bool isLossless = expConfig.tier == RenderQualityTier::Lossless;
         bool customVideoFilter = expAdvVideoArgsBuf[0]
             && !isAutoAdvancedVideoArgs(expAdvVideoArgsBuf);
@@ -6534,22 +6546,17 @@ void MenuInterface::drawExpRenderTab() {
             ImGui::EndCombo();
         }
 
-        imguiTextTr("Smooth Camera");
-        ImGui::SameLine(inputW);
-        if (Widgets::ToggleSwitch("##cinematicSmoothCam", &expConfig.cinematicSmoothCam, theme, anim))
-            saveRenderConfig(expConfig);
-
-        ImGui::BeginDisabled(apiLimited);
-        if (Widgets::StyledSliderFloat("Contrast", &expConfig.cineContrast, 0.5f, 2.0f, theme))
-            saveRenderConfig(expConfig);
-        if (Widgets::StyledSliderFloat("Saturation", &expConfig.cineSaturation, 0.0f, 2.0f, theme))
-            saveRenderConfig(expConfig);
-        if (Widgets::StyledSliderFloat("Temperature", &expConfig.cineTemperature, -1.0f, 1.0f, theme))
-            saveRenderConfig(expConfig);
+        ImGui::BeginDisabled(apiLimited || !PlayLayer::get());
+        if (Widgets::StyledButton("Contrast", ImVec2(-1, 32), theme, anim))
+            enterContrastPreview();
         ImGui::EndDisabled();
         if (apiLimited) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
             imguiTextWrappedTr("Color grade needs ffmpeg.exe.");
+            ImGui::PopStyleColor();
+        } else if (!PlayLayer::get()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
+            ImGui::TextUnformatted("[enter a level first]");
             ImGui::PopStyleColor();
         }
 
@@ -6762,6 +6769,31 @@ void MenuInterface::drawExpRenderTab() {
             ImGui::TextWrapped("[!] No encoder available - install the FFmpeg API mod or set an ffmpeg.exe path to render.");
             ImGui::PopStyleColor();
         }
+
+        ImGui::Dummy(ImVec2(0, 6));
+        if (Widgets::StyledButton("Reset to Default", ImVec2(-1, 30), theme, anim)) {
+            expConfig.codec      = std::nullopt;
+            expConfig.crf        = std::nullopt;
+            expConfig.maxBitrate = std::nullopt;
+            expConfig.ext        = std::nullopt;
+            expConfig.extraArgs  = std::nullopt;
+            expConfig.videoArgs  = std::nullopt;
+            expConfig.audioArgs  = std::nullopt;
+            expConfig.audioCodec = std::nullopt;
+            expConfig.secondsAfter = 3.0f;
+            expCodecIsAdvancedOverride = false;
+            expAdvMaxBitrateBuf[0] = '\0';
+            expAdvExtBuf[0] = '\0';
+            expAdvAudioArgsBuf[0] = '\0';
+            expAdvAudioCodecBuf[0] = '\0';
+            snprintf(expAdvSecondsAfterBuf, sizeof(expAdvSecondsAfterBuf), "3");
+            saveRenderConfig(expConfig);
+            auto rp = resolve(expConfig);
+            snprintf(expAdvCodecBuf,      sizeof(expAdvCodecBuf),      "%s", rp.codec.c_str());
+            snprintf(expAdvCrfBuf,        sizeof(expAdvCrfBuf),        "%d", rp.crf);
+            snprintf(expAdvExtraArgsBuf,  sizeof(expAdvExtraArgsBuf),  "%s", rp.extraArgs.c_str());
+            snprintf(expAdvVideoArgsBuf,  sizeof(expAdvVideoArgsBuf),  "%s", rp.videoArgs.c_str());
+        }
     }
 
     ImGui::Dummy(ImVec2(0, 8));
@@ -6968,6 +7000,88 @@ void MenuInterface::drawExpRenderTab() {
             std::filesystem::create_directories(renderFolder);
         geode::utils::file::openFolder(renderFolder);
     }
+}
+
+void MenuInterface::enterContrastPreview() {
+    auto* pl = PlayLayer::get();
+    if (!pl) return;
+
+    contrastPreviewContrast    = expConfig.cineContrast;
+    contrastPreviewSaturation  = expConfig.cineSaturation;
+    contrastPreviewTemperature = expConfig.cineTemperature;
+    contrastPreviewWasShown    = shown;
+
+    shown = false;
+    anim.opening = false;
+    anim.closing = false;
+    anim.openProgress = 0.0f;
+
+    if (pl->m_uiLayer) pl->m_uiLayer->setVisible(false);
+    ContrastPreview::get()->enable(contrastPreviewContrast, contrastPreviewSaturation, contrastPreviewTemperature);
+    contrastPreviewActive = true;
+}
+
+void MenuInterface::exitContrastPreview(bool save) {
+    if (save) {
+        expConfig.cineContrast    = contrastPreviewContrast;
+        expConfig.cineSaturation  = contrastPreviewSaturation;
+        expConfig.cineTemperature = contrastPreviewTemperature;
+        saveRenderConfig(expConfig);
+    }
+    ContrastPreview::get()->disable();
+    if (auto* pl = PlayLayer::get())
+        if (pl->m_uiLayer) pl->m_uiLayer->setVisible(true);
+
+    if (contrastPreviewWasShown) {
+        shown = true;
+        anim.opening = true;
+        anim.closing = false;
+        anim.openProgress = 0.0f;
+    } else {
+        shown = false;
+        anim.opening = false;
+        anim.closing = false;
+        anim.openProgress = 0.0f;
+    }
+    contrastPreviewActive = false;
+}
+
+void MenuInterface::drawContrastPreviewPanel() {
+    if (!PlayLayer::get()) {
+        exitContrastPreview(false);
+        return;
+    }
+
+    ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.92f),
+                             ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.85f);
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize
+        | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize;
+    ImGui::Begin("##ContrastPreviewPanel", nullptr, flags);
+
+    bool changed = false;
+    changed |= Widgets::StyledSliderFloat("Contrast", &contrastPreviewContrast, 0.5f, 2.0f, theme);
+    changed |= Widgets::StyledSliderFloat("Saturation", &contrastPreviewSaturation, 0.0f, 2.0f, theme);
+    changed |= Widgets::StyledSliderFloat("Temperature", &contrastPreviewTemperature, -1.0f, 1.0f, theme);
+    if (changed) {
+        ContrastPreview::get()->setParams(contrastPreviewContrast, contrastPreviewSaturation, contrastPreviewTemperature);
+    }
+
+    if (Widgets::StyledButton("Reset", ImVec2(100, 28), theme, anim)) {
+        contrastPreviewContrast = 1.f;
+        contrastPreviewSaturation = 1.f;
+        contrastPreviewTemperature = 0.f;
+        ContrastPreview::get()->setParams(1.f, 1.f, 0.f);
+    }
+    ImGui::SameLine();
+    if (Widgets::StyledButton("Cancel", ImVec2(100, 28), theme, anim))
+        exitContrastPreview(false);
+    ImGui::SameLine();
+    if (Widgets::StyledButton("Save", ImVec2(100, 28), theme, anim))
+        exitContrastPreview(true);
+
+    ImGui::End();
 }
 
 void MenuInterface::loadSettings() {
@@ -7256,6 +7370,11 @@ void MenuInterface::drawInterface() {
             anim.closing = false;
             anim.openProgress = 0.0f;
         }
+        return;
+    }
+
+    if (contrastPreviewActive) {
+        drawContrastPreviewPanel();
         return;
     }
 

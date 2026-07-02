@@ -56,6 +56,7 @@ static constexpr KeybindEntry dispatchTable[] = {
 static bool runAction(KeybindAction action, ReplayEngine* engine, MenuInterface* ui, PlayLayer* pl) {
     switch (action) {
         case KeybindAction::MenuToggle:
+            if (ui->contrastPreviewActive) return true;
             if (toasty::frontend::isCocos()) {
                 toasty::frontend::toggleMenu();
                 return true;

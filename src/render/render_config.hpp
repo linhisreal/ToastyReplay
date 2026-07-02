@@ -50,7 +50,6 @@ struct RenderConfig {
 
     bool  cinematicEnabled   = false;
     float cinematicLetterbox = 0.f;
-    bool  cinematicSmoothCam = true;
     float cineContrast       = 1.f;   // 1.0 = neutral
     float cineSaturation     = 1.f;   // 1.0 = neutral
     float cineTemperature    = 0.f;   // -1..1, warm positive
