@@ -329,6 +329,11 @@ static void writeAnchor(std::vector<uint8_t>& payload, Anchor const& anchor) {
     uint8_t flags = 0;
     if (anchor.state.hasPlayer2) flags |= 1 << 0;
     if (anchor.state.rng.fastRandState != 0) flags |= 1 << 1;
+    // Position-only frameFix anchors (GDR2/GdrJson) drive the vanilla-timing anchor
+    // playback path; persist the flags reconcile() needs so they survive save/reload.
+    if (anchor.state.positionOnly) flags |= 1 << 2;
+    if (anchor.state.hasRotation) flags |= 1 << 3;
+    if (anchor.state.player2HasRotation) flags |= 1 << 4;
     writeLE<uint8_t>(payload, flags);
     writeLE<uint8_t>(payload, anchor.state.player1LatchMask);
     writeLE<uint8_t>(payload, anchor.state.player2LatchMask);
@@ -354,12 +359,15 @@ static Anchor readAnchor(ReadContext& ctx, std::string* error) {
     anchor.state.player1LatchMask = readLE<uint8_t>(ctx);
     anchor.state.player2LatchMask = readLE<uint8_t>(ctx);
     uint8_t reserved = readLE<uint8_t>(ctx);
-    if (!validTime(anchor.timeSeconds) || reserved != 0 || (flags & ~0x03u) != 0) {
+    if (!validTime(anchor.timeSeconds) || reserved != 0 || (flags & ~0x1Fu) != 0) {
         ctx.failed = true;
         if (error) *error = "invalid TTR3 anchor";
         return anchor;
     }
     anchor.state.hasPlayer2 = (flags & (1 << 0)) != 0;
+    anchor.state.positionOnly = (flags & (1 << 2)) != 0;
+    anchor.state.hasRotation = (flags & (1 << 3)) != 0;
+    anchor.state.player2HasRotation = (flags & (1 << 4)) != 0;
     anchor.state.player1 = readPlayerState(ctx);
     if (ctx.failed) {
         if (error && error->empty()) *error = "invalid TTR3 anchor player1";
@@ -1002,7 +1010,11 @@ namespace {
         if (!validTime(timeSeconds)) {
             return 0;
         }
-        double rawTick = std::floor(timeSeconds * bridgeTps(tps));
+        // timeSeconds is often tick/tps round-tripped back through *tps, which can land
+        // just below the intended integer tick in floating point; floor() alone would
+        // then truncate to tick-1. Same epsilon as toTTRInput's kSnapEpsilon below.
+        constexpr double kTickEpsilon = 1e-6;
+        double rawTick = std::floor(timeSeconds * bridgeTps(tps) + kTickEpsilon);
         return static_cast<int32_t>(std::clamp<double>(
             rawTick,
             0.0,

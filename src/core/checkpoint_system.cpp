@@ -148,7 +148,11 @@ void refreshRngState(bool isLevelStart) {
         return;
     }
 
-    if (engine->rngLocked) {
+    if (engine->ttrMode && engine->activeTTR && engine->activeTTR->rngLocked) {
+        if (isLevelStart) {
+            GameToolbox::fast_srand(engine->activeTTR->rngSeed);
+        }
+    } else if (engine->rngLocked) {
         uint64_t computedSeed = !playLayer->m_player1->m_isDead
             ? computeLockedSeed(engine->rngSeedVal, playLayer->m_gameState.m_currentProgress)
             : computeFallbackSeed();

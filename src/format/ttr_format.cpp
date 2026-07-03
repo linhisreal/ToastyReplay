@@ -534,6 +534,7 @@ static void writeHeader(std::vector<uint8_t>& buffer, TTRMacro const& macro) {
     if (macro.twoPlayerMode) flags |= TTR_FLAG_TWO_PLAYER;
     if (macro.rngLocked) flags |= TTR_FLAG_RNG_LOCKED;
     if (!macro.persistenceAttempts.empty()) flags |= TTR_FLAG_PERSISTENCE;
+    if (macro.macroConverted) flags |= TTR_FLAG_MACRO_CONVERTED;
     writeLE<uint32_t>(buffer, flags);
 
     size_t headerSizePosition = buffer.size();
@@ -1096,6 +1097,7 @@ TTRMacro* TTRMacro::deserialize(std::vector<uint8_t> const& data) {
     macro->platformerMode = (flags & TTR_FLAG_PLATFORMER) != 0;
     macro->twoPlayerMode = (flags & TTR_FLAG_TWO_PLAYER) != 0;
     macro->rngLocked = (flags & TTR_FLAG_RNG_LOCKED) != 0;
+    macro->macroConverted = (flags & TTR_FLAG_MACRO_CONVERTED) != 0;
 
     if (isTTR2) {
         return deserializeTTR2CompressedPayload(data, ctx.position, version, flags, headerSize, macro);
@@ -1166,12 +1168,17 @@ void TTRMacro::persistToDirectory(std::filesystem::path const& directory) {
         for (auto& input : inputList) {
             input.stepOffset = 0.0f;
             input.cbsTimeOffset = -1.0;
+            input.timeSeconds = -1.0;
+            input.swiftPairAnchor = false;
         }
     };
     if (!usesTimedAccuracy(accuracyMode)) {
         stripTimedOffsets(inputs);
+        anchors.clear();
+        checkpoints.clear();
         for (auto& attempt : persistenceAttempts) {
             stripTimedOffsets(attempt.inputs);
+            attempt.anchors.clear();
         }
         exactCbsTiming = false;
     } else {

@@ -2028,8 +2028,9 @@ void MenuInterface::drawReplayTab() {
         bool isPlatformer = engine->platformerMacros.count(macroName) > 0;
         bool isTTR = engine->ttrMacros.count(macroName) > 0;
         bool isTTR2 = engine->ttr2Macros.count(macroName) > 0;
-        bool isLegacyTTR = isTTR && !isTTR2;
-        bool isLegacyCBS = engine->legacyCbsMacros.count(macroName) > 0 && !isTTR2;
+        bool isTTR3 = engine->ttr3Macros.count(macroName) > 0;
+        bool isLegacyTTR = isTTR && !isTTR2 && !isTTR3;
+        bool isLegacyCBS = engine->legacyCbsMacros.count(macroName) > 0 && !isTTR2 && !isTTR3;
         ImGui::PushID(macroName.c_str());
 
         float xBtnW = 20.0f;
@@ -2044,7 +2045,7 @@ void MenuInterface::drawReplayTab() {
         }
         auto incompatibleText = trString("Incompatible");
         auto platformerText = trString("PLAT");
-        const char* ttrFormatTag = isTTR2 ? "TTR2" : "TTR";
+        const char* ttrFormatTag = isTTR3 ? "TTR3" : (isTTR2 ? "TTR2" : "TTR");
         float ttrLabelW = (!isIncompatible && isTTR) ? ImGui::CalcTextSize(ttrFormatTag).x + 16.0f : 0.0f;
         float gdrLabelW = (!isIncompatible && !isTTR) ? ImGui::CalcTextSize("GDR").x + 16.0f : 0.0f;
         float platformerLabelW = (!isIncompatible && isPlatformer) ? ImGui::CalcTextSize(platformerText.c_str()).x + 16.0f : 0.0f;
@@ -2076,7 +2077,9 @@ void MenuInterface::drawReplayTab() {
                 if (!tooltip.empty()) tooltip += "\n";
                 tooltip += isLegacyTTR
                     ? trString("TTR macros do not work on other menus!")
-                    : trString("TTR2 macros do not work on other menus!");
+                    : (isTTR3
+                        ? trString("TTR3 macros do not work on other menus!")
+                        : trString("TTR2 macros do not work on other menus!"));
             }
             if (!tooltip.empty()) {
                 ImGui::SetTooltip("%s", tooltip.c_str());
@@ -2161,7 +2164,7 @@ void MenuInterface::drawReplayTab() {
         if (ImGui::Button("x", ImVec2(xBtnW, xBtnW))) {
             auto dir = getReplayDirectoryPath();
             bool deleted = false;
-            std::filesystem::path targetPath = dir / (macroName + (isTTR ? (isTTR2 ? ".ttr2" : ".ttr") : ".gdr"));
+            std::filesystem::path targetPath = dir / (macroName + (isTTR ? (isTTR3 ? ".ttr3" : (isTTR2 ? ".ttr2" : ".ttr")) : ".gdr"));
             std::error_code deleteEc;
             if (std::filesystem::is_regular_file(targetPath, deleteEc) && !deleteEc) {
                 deleted = std::filesystem::remove(targetPath, deleteEc);
@@ -2174,7 +2177,7 @@ void MenuInterface::drawReplayTab() {
                     });
                     if (entry.is_regular_file() &&
                         toasty::pathToUtf8(entry.path().stem()) == macroName &&
-                        ((isTTR && (ext == ".ttr2" || ext == ".ttr")) || (!isTTR && ext == ".gdr"))) {
+                        ((isTTR && (ext == ".ttr3" || ext == ".ttr2" || ext == ".ttr")) || (!isTTR && ext == ".gdr"))) {
                         std::filesystem::remove(entry.path());
                         deleted = true;
                         break;
@@ -2661,7 +2664,7 @@ void MenuInterface::drawReplayTab() {
             replayConvertSelectedPath = pathKey;
             std::strncpy(replayConvertNameBuffer, entry.stem.c_str(), sizeof(replayConvertNameBuffer) - 1);
             replayConvertNameBuffer[sizeof(replayConvertNameBuffer) - 1] = '\0';
-            replayConvertTarget = toasty::conversion::ConversionTarget::TTR2;
+            replayConvertTarget = toasty::conversion::ConversionTarget::TTR3;
             replayConvertStatus.clear();
             replayConvertWarnings.clear();
             replayConvertStatusOk = false;
@@ -2741,26 +2744,16 @@ void MenuInterface::drawReplayTab() {
 
         if (selectedForeign->supported) {
             using toasty::conversion::ConversionTarget;
-            bool showTTR3Option = Mod::get()->getSavedValue<bool>("experimental_ttr3_conversion", false);
-            if (!showTTR3Option && replayConvertTarget == ConversionTarget::TTR3) {
-                replayConvertTarget = ConversionTarget::TTR2;
-            }
 
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + listPadX);
-            int pillCount = showTTR3Option ? 3 : 2;
+            int pillCount = 2;
             float targetW = (ImGui::GetContentRegionAvail().x - listPadX - 10.0f * (pillCount - 1)) / pillCount;
-            if (Widgets::PillButton("TTR2##convertTarget", replayConvertTarget == ConversionTarget::TTR2, targetW, theme, anim)) {
-                replayConvertTarget = ConversionTarget::TTR2;
+            if (Widgets::PillButton("TTR3##convertTarget", replayConvertTarget == ConversionTarget::TTR3, targetW, theme, anim)) {
+                replayConvertTarget = ConversionTarget::TTR3;
             }
             ImGui::SameLine(0, 10);
             if (Widgets::PillButton("GDR##convertTarget", replayConvertTarget == ConversionTarget::GDR, targetW, theme, anim)) {
                 replayConvertTarget = ConversionTarget::GDR;
-            }
-            if (showTTR3Option) {
-                ImGui::SameLine(0, 10);
-                if (Widgets::PillButton("TTR3##convertTarget", replayConvertTarget == ConversionTarget::TTR3, targetW, theme, anim)) {
-                    replayConvertTarget = ConversionTarget::TTR3;
-                }
             }
 
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + listPadX);
@@ -4885,11 +4878,6 @@ void MenuInterface::drawSettingsTab() {
     }
     ImGui::PopStyleColor(3);
     ImGui::PopStyleVar(2);
-
-    bool expTTR3Conversion = mod->getSavedValue<bool>("experimental_ttr3_conversion", false);
-    if (Widgets::ToggleSwitch("TTR3 Conversion Method", &expTTR3Conversion, theme, anim)) {
-        mod->setSavedValue("experimental_ttr3_conversion", expTTR3Conversion);
-    }
 
     ImGui::Dummy(ImVec2(0, 12));
     Widgets::SectionHeader("Credits", theme);

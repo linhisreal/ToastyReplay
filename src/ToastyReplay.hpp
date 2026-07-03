@@ -393,6 +393,26 @@ public:
                 }
             }
 
+            if (extension == ".ttr3") {
+                auto bytes = ReplayStorage::readReplayBytes(path);
+                bool validMagic = bytes && bytes->size() >= 12 &&
+                    (*bytes)[0] == 'T' && (*bytes)[1] == 'T' && (*bytes)[2] == 'R' && (*bytes)[3] == '3';
+                if (!validMagic) {
+                    foreignCandidates.push_back(path);
+                    continue;
+                }
+
+                uint32_t flags = 0;
+                std::memcpy(&flags, bytes->data() + 8, sizeof(uint32_t));
+
+                addUsable(stem, true);
+                ttr3Macros.insert(stem);
+                if ((flags & (1u << 2)) != 0) { // toasty::ttr3::FlagPlatformer
+                    platformerMacros.insert(stem);
+                }
+                continue;
+            }
+
             if (extension == ".ttr2" || extension == ".ttr") {
                 bool isTTR2 = extension == ".ttr2";
                 uint32_t flags = 0;
@@ -1149,24 +1169,44 @@ public:
         return lastTickIndex;
     }
 
+    template <typename AnchorVec>
+    AnchorVec* filterActiveAnchors(AnchorVec* anchors) const {
+        if (!anchors) {
+            return nullptr;
+        }
+        bool const frameFix = !anchors->empty() && anchors->front().positionOnly;
+        if (!frameFix && !usesTimedAccuracy(activeMacroAccuracyMode())) {
+            return nullptr;
+        }
+        return anchors;
+    }
+
     std::vector<PlaybackAnchor>* activeAnchors() {
+        std::vector<PlaybackAnchor>* anchors = nullptr;
         if (ttrMode) {
             if (auto* attempt = activePersistencePlaybackAttempt()) {
-                return &attempt->anchors;
+                anchors = &attempt->anchors;
+            } else if (activeTTR) {
+                anchors = &activeTTR->anchors;
             }
-            return activeTTR ? &activeTTR->anchors : nullptr;
+        } else if (activeMacro) {
+            anchors = &activeMacro->anchors;
         }
-        return activeMacro ? &activeMacro->anchors : nullptr;
+        return filterActiveAnchors(anchors);
     }
 
     std::vector<PlaybackAnchor> const* activeAnchors() const {
+        std::vector<PlaybackAnchor> const* anchors = nullptr;
         if (ttrMode) {
             if (auto const* attempt = activePersistencePlaybackAttempt()) {
-                return &attempt->anchors;
+                anchors = &attempt->anchors;
+            } else if (activeTTR) {
+                anchors = &activeTTR->anchors;
             }
-            return activeTTR ? &activeTTR->anchors : nullptr;
+        } else if (activeMacro) {
+            anchors = &activeMacro->anchors;
         }
-        return activeMacro ? &activeMacro->anchors : nullptr;
+        return filterActiveAnchors(anchors);
     }
 
     bool activeAnchorsArePositionOnly() const {

@@ -250,7 +250,7 @@ private:
     double replayLoadReadyTime = 0.0;
     std::string replayConvertSelectedPath;
     char replayConvertNameBuffer[256] = {0};
-    toasty::conversion::ConversionTarget replayConvertTarget = toasty::conversion::ConversionTarget::TTR2;
+    toasty::conversion::ConversionTarget replayConvertTarget = toasty::conversion::ConversionTarget::TTR3;
     bool replayConvertRunning = false;
     bool replayConvertStatusOk = false;
     std::string replayConvertStatus;

@@ -34,6 +34,7 @@ enum TTRFlags : uint32_t {
     TTR_FLAG_ACCURACY_SUBSTEP = 1 << 6,
     TTR_FLAG_EXACT_CBS_TIMING = 1 << 7,
     TTR_FLAG_PERSISTENCE = 1 << 8,
+    TTR_FLAG_MACRO_CONVERTED = 1 << 9,
 };
 
 struct TTRInput {

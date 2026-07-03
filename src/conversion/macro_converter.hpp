@@ -5,6 +5,7 @@
 #include "format/ttr_format.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <ctime>
 #include <cmath>
@@ -54,7 +55,6 @@ enum class ReplayFormat {
 };
 
 enum class ConversionTarget {
-    TTR2,
     TTR3,
     GDR,
 };
@@ -115,9 +115,14 @@ struct ImportedReplay {
     std::vector<ImportedTpsEvent> tpsEvents;
     std::vector<std::string> warnings;
     bool sourceLosslessVerified = false;
+    bool hasTcbotV2VersionByte = false;
     bool hasFractionalPlaintextFrames = false;
     bool hasDecodedGdr2Extensions = false;
+    bool hasUvBotPhysicsAnchors = false;
+    bool ybot2SourceTpsHighEnough = false;
     bool convertedForTTR3 = false;
+    bool hasDeterministicSeed = false;
+    uint64_t deterministicSeed = 0;
 };
 
 struct DetectedReplay {
@@ -155,12 +160,30 @@ inline int sanitizeTTR3Button(int button) {
 }
 
 inline int32_t materializeTTR3Tick(double timeSeconds, double fps) {
-    double tick = std::floor(std::max(0.0, timeSeconds) * safeTTR3Fps(fps));
+    // frame/fps round-tripped through *fps often lands just below the
+    // intended integer tick (e.g. 360 TPS mismatches ~6% of frames), so
+    // floor() alone truncates to the wrong tick. Same epsilon guard as
+    // prepareOutputInputs' kFractionEpsilon.
+    constexpr double kTickEpsilon = 0.000001;
+    double tick = std::floor(std::max(0.0, timeSeconds) * safeTTR3Fps(fps) + kTickEpsilon);
     return static_cast<int32_t>(std::clamp<double>(
         tick,
         0.0,
         static_cast<double>(std::numeric_limits<int32_t>::max())
     ));
+}
+
+// Sub-tick offset (seconds) of an input past its tick boundary, snapping the
+// tiny float residue left by time = frame/fps round-tripping to exactly 0.
+// Without the snap a ~1e-13 residue reads as a real offset and misclassifies a
+// clean integer-frame macro (TCM/GDR at 360 TPS) as CBS, switching the physics-
+// stepping model and diverging playback. Genuine CBS offsets (a meaningful
+// fraction of a tick) exceed the threshold and survive. Fraction epsilon matches
+// toTTRInput's kSnapEpsilon.
+inline double ttr3SnappedCbsOffset(double timeSeconds, int32_t tick, double fps) {
+    double safe = safeTTR3Fps(fps);
+    double offset = timeSeconds - static_cast<double>(tick) / safe;
+    return offset * safe > 1e-6 ? offset : 0.0;
 }
 
 inline void finishImportForTTR3(ImportedReplay& replay) {
@@ -173,10 +196,9 @@ inline void finishImportForTTR3(ImportedReplay& replay) {
         return a.sequence < b.sequence;
     });
 
-    constexpr double kDuplicateEpsilon = 0.000001;
-    std::unordered_map<int, double> lastTransitionTime;
     std::vector<ImportedInput> normalized;
     normalized.reserve(replay.inputs.size());
+    std::array<bool, 6> held = { false, false, false, false, false, false };
 
     for (auto input : replay.inputs) {
         input.button = sanitizeTTR3Button(input.button);
@@ -189,23 +211,87 @@ inline void finishImportForTTR3(ImportedReplay& replay) {
             input.sourceFrame = input.time * replay.fps;
         }
 
-        int transitionKey = input.button
-            | (input.player2 ? 0x100 : 0)
-            | (input.pressed ? 0x200 : 0);
-        auto last = lastTransitionTime.find(transitionKey);
-        if (last != lastTransitionTime.end() && std::abs(input.time - last->second) <= kDuplicateEpsilon) {
+        input.time += 1.0 / replay.fps;
+        input.sourceFrame += 1.0;
+
+        size_t holdIndex = (input.player2 ? 3u : 0u) + static_cast<size_t>(input.button - 1);
+        if (!input.swift && held[holdIndex] == input.pressed) {
             continue;
         }
-        lastTransitionTime[transitionKey] = input.time;
+        held[holdIndex] = input.pressed;
 
         input.tick = materializeTTR3Tick(input.time, replay.fps);
-        input.cbsTimeOffset = std::max(0.0, input.time - static_cast<double>(input.tick) / replay.fps);
-        input.stepOffset = static_cast<float>(std::clamp(input.cbsTimeOffset * replay.fps, 0.0, 0.999999));
         input.sequence = static_cast<uint64_t>(normalized.size());
         normalized.push_back(input);
     }
 
     replay.inputs = std::move(normalized);
+    bool adjustedSameTickInputs = false;
+    if (replay.inputs.size() > 1) {
+        double const tickDuration = 1.0 / replay.fps;
+        size_t i = 0;
+        while (i < replay.inputs.size()) {
+            int64_t const tick = replay.inputs[i].tick;
+            size_t tickEnd = i + 1;
+            while (tickEnd < replay.inputs.size() && replay.inputs[tickEnd].tick == tick) {
+                ++tickEnd;
+            }
+
+            if (tickEnd - i > 1) {
+                std::unordered_map<int, std::vector<size_t>> groups;
+                for (size_t j = i; j < tickEnd; ++j) {
+                    if (replay.inputs[j].swift) {
+                        continue;
+                    }
+                    int const key = replay.inputs[j].button | (replay.inputs[j].player2 ? 0x100 : 0);
+                    groups[key].push_back(j);
+                }
+
+                for (auto const& entry : groups) {
+                    auto const& indices = entry.second;
+                    if (indices.size() < 2 || !replay.inputs[indices.front()].pressed) {
+                        continue;
+                    }
+
+                    size_t pressCount = 0;
+                    for (size_t idx : indices) {
+                        if (replay.inputs[idx].pressed) ++pressCount;
+                    }
+                    if (pressCount < 2) {
+                        continue;
+                    }
+
+                    double const baseTime = static_cast<double>(tick) / replay.fps;
+                    double const fractionStep = 1.0 / static_cast<double>(indices.size());
+                    for (size_t k = 0; k < indices.size(); ++k) {
+                        double const fraction = static_cast<double>(k) * fractionStep;
+                        replay.inputs[indices[k]].time = baseTime + fraction * tickDuration;
+                    }
+                    adjustedSameTickInputs = true;
+                }
+            }
+
+            i = tickEnd;
+        }
+    }
+
+    if (adjustedSameTickInputs) {
+        replay.needsCbsTiming = true;
+        std::stable_sort(replay.inputs.begin(), replay.inputs.end(), [](ImportedInput const& a, ImportedInput const& b) {
+            if (a.time != b.time) return a.time < b.time;
+            if (a.sourceFrame != b.sourceFrame) return a.sourceFrame < b.sourceFrame;
+            return a.sequence < b.sequence;
+        });
+    }
+
+    for (size_t i = 0; i < replay.inputs.size(); ++i) {
+        auto& input = replay.inputs[i];
+        input.tick = materializeTTR3Tick(input.time, replay.fps);
+        input.cbsTimeOffset = ttr3SnappedCbsOffset(input.time, static_cast<int32_t>(input.tick), replay.fps);
+        input.stepOffset = static_cast<float>(std::clamp(input.cbsTimeOffset * replay.fps, 0.0, 0.999999));
+        input.sequence = static_cast<uint64_t>(i);
+    }
+
     if (!replay.inputs.empty()) {
         replay.duration = std::max(replay.duration, replay.inputs.back().time);
     }
@@ -215,6 +301,31 @@ inline void finishImportForTarget(ImportedReplay& replay, ConversionTarget targe
     if (target == ConversionTarget::TTR3) {
         finishImportForTTR3(replay);
     }
+}
+
+inline void stripVanillaPlaybackFixups(TTRMacro& macro, bool keepAnchors = false) {
+    for (auto& input : macro.inputs) {
+        input.stepOffset = 0.0f;
+        input.cbsTimeOffset = -1.0;
+        input.timeSeconds = -1.0;
+        input.swiftPairAnchor = false;
+    }
+    // FrameFix macros (GDR2/GdrJson position anchors) keep vanilla input timing but
+    // still need their authoritative per-tick position anchors applied at playback.
+    if (!keepAnchors) {
+        macro.anchors.clear();
+    }
+    macro.checkpoints.clear();
+    for (auto& attempt : macro.persistenceAttempts) {
+        for (auto& input : attempt.inputs) {
+            input.stepOffset = 0.0f;
+            input.cbsTimeOffset = -1.0;
+            input.timeSeconds = -1.0;
+            input.swiftPairAnchor = false;
+        }
+        attempt.anchors.clear();
+    }
+    macro.exactCbsTiming = false;
 }
 
 inline TTRMacro buildTTR3FromImported(
@@ -240,15 +351,30 @@ inline TTRMacro buildTTR3FromImported(
     bool const hasSubTickPrecision = std::any_of(
         imported.inputs.begin(),
         imported.inputs.end(),
-        [](ImportedInput const& input) {
-            bool const offsetNonzero = std::isfinite(input.stepOffset) && input.stepOffset > 0.0f;
+        [fps](ImportedInput const& input) {
+            constexpr float kStepOffsetEpsilon = 1e-4f;
+            bool const offsetNonzero = std::isfinite(input.stepOffset) && input.stepOffset > kStepOffsetEpsilon;
             bool const absoluteTime = std::isfinite(input.time)
                 && std::isfinite(input.sourceFrame)
-                && input.time - input.sourceFrame * (1.0 / 240.0) > 1e-6;
+                && input.time - input.sourceFrame * (1.0 / fps) > 1e-6;
             return offsetNonzero || absoluteTime;
         });
     macro.accuracyMode = hasSubTickPrecision ? AccuracyMode::CBS : AccuracyMode::Vanilla;
     macro.exactCbsTiming = hasSubTickPrecision;
+
+    // FrameFix: a vanilla-timed macro (no sub-tick inputs) that carries authoritative
+    // position anchors (GDR2/GdrJson frameFixes). TTR3's core is pure vanilla input
+    // replay, but these foreign macros drift without their per-tick position corrections,
+    // so we keep the anchors and let the position-only playback path apply them at
+    // vanilla timing. Genuine CBS macros keep sub-tick timing instead.
+    bool const isFrameFix = !hasSubTickPrecision
+        && !imported.anchors.empty()
+        && std::all_of(imported.anchors.begin(), imported.anchors.end(),
+            [](PlaybackAnchor const& anchor) { return anchor.positionOnly; });
+    if (imported.hasDeterministicSeed) {
+        macro.rngLocked = true;
+        macro.rngSeed = static_cast<uint32_t>(imported.deterministicSeed ^ (imported.deterministicSeed >> 32));
+    }
     macro.platformerMode = imported.platformerMode;
     macro.twoPlayerMode = imported.twoPlayerMode;
     macro.anchors = imported.anchors;
@@ -280,7 +406,7 @@ inline TTRMacro buildTTR3FromImported(
         out.setPressed(input.pressed);
         out.timeSeconds = timeSeconds;
         out.swiftPairAnchor = input.swift && input.pressed;
-        out.cbsTimeOffset = std::max(0.0, timeSeconds - static_cast<double>(out.tick) / fps);
+        out.cbsTimeOffset = ttr3SnappedCbsOffset(timeSeconds, out.tick, fps);
         out.stepOffset = static_cast<float>(std::clamp(out.cbsTimeOffset * fps, 0.0, 0.999999));
         macro.twoPlayerMode = macro.twoPlayerMode || input.player2;
         macro.duration = std::max(macro.duration, timeSeconds);
@@ -288,22 +414,7 @@ inline TTRMacro buildTTR3FromImported(
     }
 
     if (macro.accuracyMode == AccuracyMode::Vanilla) {
-        for (auto& input : macro.inputs) {
-            input.stepOffset = 0.0f;
-            input.cbsTimeOffset = -1.0;
-            input.timeSeconds = -1.0;
-            input.swiftPairAnchor = false;
-        }
-        if (macro.anchors.size() > 1) {
-            macro.anchors.erase(macro.anchors.begin() + 1, macro.anchors.end());
-        }
-        macro.checkpoints.clear();
-        for (auto& attempt : macro.persistenceAttempts) {
-            if (attempt.anchors.size() > 1) {
-                attempt.anchors.erase(attempt.anchors.begin() + 1, attempt.anchors.end());
-            }
-        }
-        macro.macroConverted = false;
+        stripVanillaPlaybackFixups(macro, /*keepAnchors=*/isFrameFix);
     }
 
     return macro;
@@ -357,6 +468,7 @@ inline TTR3Eligibility inspectTTR3Eligibility(ReplayFormat format, TTR3Inspectio
         case ReplayFormat::Plaintext:
             return facts.hasFractionalPlaintextFrames ? lossless() : blocked();
         case ReplayFormat::GDR2:
+        case ReplayFormat::GdrJson:
             return facts.hasDecodedGdr2Extensions ? lossless() : blocked();
         case ReplayFormat::YBot2:
             return facts.ybot2SourceTpsHighEnough ? lossless() : blocked();
@@ -374,7 +486,6 @@ inline TTR3Eligibility inspectTTR3Eligibility(ReplayFormat format, TTR3Inspectio
         case ReplayFormat::KDBot:
         case ReplayFormat::XBotFrame:
         case ReplayFormat::XdBot:
-        case ReplayFormat::GdrJson:
         case ReplayFormat::RBot:
         case ReplayFormat::ReplayEngine2:
         case ReplayFormat::Silicate1:

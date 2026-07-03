@@ -893,6 +893,7 @@ static ImportedReplay parseYBot2(std::vector<uint8_t> const& data) {
     }
     ImportTimeline timeline(replay.fps);
     replay.fps = timeline.initialFps();
+    replay.ybot2SourceTpsHighEnough = replay.fps >= 240.0;
 
     reader.seek(16 + metaLength);
     for (uint32_t i = 0; i < blobs; ++i) {
@@ -992,6 +993,9 @@ static ImportedReplay parsePlaintext(std::vector<uint8_t> const& data) {
         int p2Flag = 1;
         stream >> frame >> down >> button >> p2Flag;
         if (!stream) continue;
+        if (std::abs(frame - std::round(frame)) > 0.000001) {
+            replay.hasFractionalPlaintextFrames = true;
+        }
         bool player2 = p2Flag == 0;
         addInput(replay, frame / replay.fps, static_cast<int64_t>(std::llround(frame)), button, player2, down == 1);
     }
@@ -1133,6 +1137,7 @@ static ImportedReplay parseTCBot(std::vector<uint8_t> const& data) {
 
     ImportedReplay replay;
     replay.format = ReplayFormat::TCBot;
+    replay.hasTcbotV2VersionByte = version == 2;
     if (rateFieldIsTps) {
         replay.fps = static_cast<double>(rateField);
     } else {
@@ -1465,7 +1470,9 @@ static ImportedReplay parseSilicate3(std::vector<uint8_t> const& data) {
         ImportedReplay replay;
         replay.format = ReplayFormat::Silicate3;
         replay.fps = reader.f64le();
-        reader.skip(static_cast<size_t>(metaSize) - 8);
+        replay.deterministicSeed = reader.u64le();
+        replay.hasDeterministicSeed = true;
+        reader.skip(static_cast<size_t>(metaSize) - 16);
         ImportTimeline timeline(replay.fps);
 
         if (reader.remaining() < 1) throw FormatError("invalid Silicate 3 footer");
@@ -1910,17 +1917,23 @@ static ImportedReplay parseGDR2(std::vector<uint8_t> const& data) {
     if (extEnd > data.size()) throw FormatError("GDR2 extension exceeds file");
 
     bool decodedFixes = false;
-    if (botName == "xdBot" && extSize > 0) {
+    if (extSize > 0) {
+        size_t const extStart = reader.position();
         try {
             decodedFixes = decodeGdrFrameFixExtension(reader, extEnd, replay);
         } catch (std::exception const&) {
             decodedFixes = false;
+        }
+        if (!decodedFixes) {
             replay.anchors.clear();
+            reader.seek(extStart);
         }
     }
     reader.seek(extEnd);
     if (decodedFixes) {
         replay.hasDecodedGdr2Extensions = true;
+        geode::log::info("[TR-CONV] imported {} frameFix anchors from GDR bot '{}'",
+            replay.anchors.size(), botName);
         addWarningOnce(replay, "Imported frame-fix positions so converted playback follows its recorded path.");
     } else if (extSize > 0 || hasExtension) {
         addWarningOnce(replay, "GDR2 extensions were imported as inputs only; custom physics data was skipped.");
@@ -2193,6 +2206,7 @@ static ImportedReplay parseUvBot(std::vector<uint8_t> const& data) {
         readUvBotPhysicsAnchor(reader, replay, true);
     }
     if (totalPhysics != 0) {
+        replay.hasUvBotPhysicsAnchors = true;
         addWarningOnce(replay, "Converted uvBot physics data into Toasty anchors.");
     }
     finishImport(replay);
@@ -2322,7 +2336,6 @@ static double preparedDuration(
 
 static std::string conversionTargetExtension(ConversionTarget target) {
     switch (target) {
-        case ConversionTarget::TTR2: return ".ttr2";
         case ConversionTarget::TTR3: return ".ttr3";
         case ConversionTarget::GDR: return ".gdr";
     }
@@ -2503,8 +2516,11 @@ ConversionResult convertReplay(
             // is TTR3-specific and does NOT apply to TTR2 (see below), which has always been
             // a best-effort conversion like GDR.
             TTR3InspectionFacts facts;
+            facts.hasTcbotV2VersionByte = imported->hasTcbotV2VersionByte;
             facts.hasFractionalPlaintextFrames = imported->hasFractionalPlaintextFrames;
             facts.hasDecodedGdr2Extensions = imported->hasDecodedGdr2Extensions;
+            facts.hasUvBotPhysicsAnchors = imported->hasUvBotPhysicsAnchors;
+            facts.ybot2SourceTpsHighEnough = imported->ybot2SourceTpsHighEnough;
             auto eligibility = inspectTTR3Eligibility(imported->format, facts);
             if (!eligibility.lossless || eligibility.route != TTR3Route::LosslessTTR3) {
                 addWarningOnce(*imported, eligibility.message);
@@ -2543,50 +2559,6 @@ ConversionResult convertReplay(
             result.warnings = imported->warnings;
         }
 
-        if (target == ConversionTarget::TTR2) {
-            TTRMacro macro;
-            macro.author = std::move(author);
-            macro.name = outputName;
-            macro.persistedName = outputName;
-            macro.levelName = imported->levelName.empty() ? outputName : imported->levelName;
-            macro.levelId = imported->levelId;
-            macro.framerate = result.fps;
-            macro.duration = outputDuration;
-            macro.accuracyMode = outputAccuracy;
-            macro.platformerMode = imported->platformerMode;
-            macro.twoPlayerMode = imported->twoPlayerMode;
-            macro.exactCbsTiming = useCbsTiming;
-            macro.anchors = imported->anchors;
-            macro.recordTimestamp = static_cast<int64_t>(std::time(nullptr));
-            macro.inputs.reserve(inputs.size());
-            for (auto const& input : inputs) {
-                macro.recordAction(
-                    static_cast<int>(std::clamp<int64_t>(input.tick, 0, std::numeric_limits<int32_t>::max())),
-                    input.button,
-                    input.player2,
-                    input.pressed,
-                    useCbsTiming ? input.stepOffset : 0.0f,
-                    useCbsTiming ? input.cbsTimeOffset : -1.0
-                );
-            }
-            auto bytes = macro.serialize();
-            if (bytes.empty()) throw FormatError("Failed to serialize TTR2 output.");
-            std::ofstream output(outputPath, std::ios::binary);
-            output.write(reinterpret_cast<char const*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-            if (!output) throw FormatError("Failed to write TTR2 output.");
-
-            result.ok = true;
-            result.outputName = outputName;
-            result.outputPath = outputPath;
-            std::ostringstream message;
-            message << "Converted " << result.inputCount << " inputs at " << result.fps
-                    << " TPS to " << outputName << conversionTargetExtension(target);
-            result.message = message.str();
-            geode::log::info("[TR-CONV][I003] TTR2 conversion finished: out={} inputs={} fps={:.1f} cbs={}",
-                toasty::pathToUtf8(result.outputPath), result.inputCount, result.fps, useCbsTiming);
-            return result;
-        }
-
         MacroSequence macro;
         macro.author = std::move(author);
         macro.name = outputName;
@@ -2598,7 +2570,9 @@ ConversionResult convertReplay(
         macro.accuracyMode = outputAccuracy;
         macro.platformerMode = imported->platformerMode;
         macro.hasPlatformerModeMetadata = true;
-        macro.anchors = imported->anchors;
+        macro.anchors = outputAccuracy == AccuracyMode::Vanilla
+            ? std::vector<PlaybackAnchor>{}
+            : imported->anchors;
         macro.inputs.reserve(inputs.size());
         for (auto const& input : inputs) {
             macro.inputs.emplace_back(
@@ -2731,17 +2705,13 @@ ConversionResult convertNativeGDRToTTRDuplicate(
             );
         }
 
+        // Keep authoritative position-only frameFix anchors on vanilla macros so the
+        // position-only playback path can apply them (matches buildTTR3FromImported).
+        bool const isFrameFix = !macro.anchors.empty()
+            && std::all_of(macro.anchors.begin(), macro.anchors.end(),
+                [](PlaybackAnchor const& anchor) { return anchor.positionOnly; });
         if (resolvedMode == AccuracyMode::Vanilla) {
-            if (macro.anchors.size() > 1) {
-                macro.anchors.erase(macro.anchors.begin() + 1, macro.anchors.end());
-            }
-            macro.checkpoints.clear();
-            for (auto& attempt : macro.persistenceAttempts) {
-                if (attempt.anchors.size() > 1) {
-                    attempt.anchors.erase(attempt.anchors.begin() + 1, attempt.anchors.end());
-                }
-            }
-            macro.macroConverted = false;
+            stripVanillaPlaybackFixups(macro, /*keepAnchors=*/isFrameFix);
         }
 
         auto outputBytes = macro.serialize();

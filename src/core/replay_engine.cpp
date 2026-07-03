@@ -47,6 +47,11 @@ namespace {
     }
 
     static bool resolveFlipState() {
+        auto* engine = ReplayEngine::get();
+        if (engine && engine->ttrMode && engine->activeTTR && engine->activeTTR->macroConverted) {
+            return false;
+        }
+
         auto* playLayer = PlayLayer::get();
         if (!playLayer) return GameManager::get()->getGameVariable("0010");
         if (playLayer->m_levelSettings->m_platformerMode) return false;
@@ -376,6 +381,7 @@ class $modify(MacroEngineBaseLayer, GJBaseGameLayer) {
             engine->engineMode == MODE_EXECUTE &&
             engine->ttrMode &&
             engine->activeTTR &&
+            !engine->activeTTR->macroConverted &&
             !engine->activeTTR->inputs.empty() &&
             engine->activeTTR->anchors.empty() &&
             ReplayEngine::runtimeAccuracyModeFor(engine->activeTTR->accuracyMode) != AccuracyMode::CBS;
